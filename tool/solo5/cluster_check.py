@@ -257,6 +257,7 @@ def tampering(label, records, native, report):
 
     forwarded = first(lambda e: e["what"] == "in" and e.get("decision") == "forward")
     written = first(lambda e: e["what"] == "out" and not e["flood"] and e["id"] == record["log"][forwarded]["id"])
+    request = first(lambda e: e["what"] == "request" and e["sent"])
     reply = first(lambda e: e["what"] == "in" and e.get("decision") == "client")
     rows = next(node for node in range(NODES) if record["boots"][node][-1]["rows"])
     line = next(index for index, text in enumerate(record["boots"][0][0]["lines"])
@@ -281,7 +282,15 @@ def tampering(label, records, native, report):
     edits = {
         "a frame the harness wrote, left out of its log": (drop_log(written), "had not written to its link"),
         "a frame the harness forwarded, logged as dropped":
-            (lambda r: r["log"][forwarded].__setitem__("decision", "drop"), "the simulator cannot do ('deliver'"),
+            (lambda r: r["log"][forwarded].__setitem__("decision", "drop"), "no copy allowed"),
+        "a forward with no originating arrival":
+            (lambda r: r["log"][written].__setitem__("id", -1), "no earlier arrival"),
+        "a forwarded frame with different bytes":
+            (lambda r: r["log"][written].__setitem__("frame", ""), "does not match its arrival"),
+        "a single forward logged twice":
+            (lambda r: r["log"].insert(written, dict(r["log"][written])), "no copy allowed"),
+        "a request with missing frame bytes":
+            (lambda r: r["log"][request].__setitem__("frame", ""), "does not match its frame"),
         "a frame a node sent, left out of the log": (drop_log(forwarded), "frames on its link"),
         "a reply with another value": (value, "on the node's link is"),
         "a row missing from a block image": (lambda r: r["boots"][rows][-1]["rows"].pop(), "the block image holds"),

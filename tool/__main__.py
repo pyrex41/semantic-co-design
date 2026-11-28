@@ -2,6 +2,7 @@
 python3 -m tool check <solo5 | solo5-host>   the effect shim of tool/solo5 against the simulator
 python3 -m tool check <solo5-cluster | solo5-cluster-host>   three Raft servers on that shim
 python3 -m tool record <example | target>    regenerate its retained evidence
+python3 -m tool real <example>               run an example as OS processes and check their logs
 python3 -m tool compile <example | target> <dir>   write IR, C, shared library and executable
 
 An example is tool/examples/<name>/; a target is targets/<name>/, looked up when there is
@@ -32,6 +33,10 @@ def main(argv):
             else:       # a target outside the kernel: targets/<name>/check.py
                 module = importlib.import_module(f"targets.{name}.check")
                 module.main(record=argv[0] == "record")
+        return 0
+    if len(argv) >= 2 and argv[0] == "real":
+        for name in argv[1:]:
+            importlib.import_module(f".examples.{name}.real", __package__).main()
         return 0
     if len(argv) == 3 and argv[0] == "compile":
         from .compile import build

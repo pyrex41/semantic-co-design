@@ -58,6 +58,8 @@ A result here only counts if it avoids three shortcuts.
 | [examples/](examples/): VM, decoder, railway, queries | **Hand staging.** Each `spec.shen` and `spec.maude` builds the residual program itself, as a tree of `seq`, `set`, `while` and `emit`. They exercise the shared C backend. They are not evidence that an interpreter was specialized. |
 | [example/](example/README.md): three applications in App Shen | A separate line of work that reached this branch with the commits of `main` up to `54e4d74`. App Shen is its own dialect with a Python reference evaluator, and Python hosts connect the generated code to databases and sockets. It does not use `tool/` and was not examined against the three cheats here. Its gate is `checks.<system>.generated-applications`. |
 
+The [patterns catalog](experiments/patterns/README.md) follows the same question through the Gang of Four, SICP and Norvig’s PAIP: what can a library decide once, and what must it still do on every call? Start with the [three-function C client](experiments/patterns/client.c), or go directly to the book you want. The [first-projection guide](experiments/patterns/projections/README.md) shows how to run and edit all 75 pattern programs in Shen and Maude, then inspect the native functions produced by each specializer.
+
 ## Try it
 
 ```sh

@@ -66,7 +66,7 @@ from .. import sim
 from ..compile import Trap
 from .cluster import address, message, node_of
 from .compare import Mismatch, PlanDraw, clocked, image_rows, need, parse, role
-from .run import BROADCAST, unframe
+from .run import BROADCAST, frame, unframe
 
 SLACK = 2.0
 
@@ -223,6 +223,45 @@ def reconstruct(native, record):
                            f"is {list(effect)}" + ("" if role(schema, effect) == "output" else
                                                    f", a message to node {effect[1]} from node {node}"))
             emitted[node, number] = sent
+
+    # Each write to a link spends one copy authorized by an earlier arrival.
+    # Some copies may still be pending when the run ends.
+    arrivals, copies = {}, {}
+    for entry in log:
+        what = entry["what"]
+        if what == "request":
+            event = entry["event"]
+            kind = schema.events.get(event[0]) if event else None
+            need(kind is not None and kind.role == "request"
+                 and entry["frame"] == frame(schema, event).hex(),
+                 f"request {event} does not match its frame")
+        elif what == "in":
+            number = entry["id"]
+            need(number not in arrivals, f"arrival ID {number} is repeated")
+            arrivals[number] = entry
+            count = {"forward": 1, "dup": 2}.get(entry["decision"], 0)
+            if count:
+                parsed = message(schema, bytes.fromhex(entry["frame"]))
+                to = entry["to"]
+                need(parsed is not None and parsed[0] == to and 0 <= to < n,
+                     f"arrival {number} has the wrong destination")
+                copies[number, False] = count
+                if "flood" in entry:
+                    need(0 <= entry["flood"] < n and entry["flood"] not in (entry["node"], to),
+                         f"arrival {number} has the wrong flood destination")
+                    copies[number, True] = 1
+        elif what == "out":
+            number, flood = entry["id"], entry["flood"]
+            arrival = arrivals.get(number)
+            need(arrival is not None, f"forwarded frame {number} has no earlier arrival")
+            key = (number, flood)
+            need(copies.get(key, 0) > 0,
+                 f"forwarded frame {number} has no copy allowed by its arrival")
+            destination = arrival["flood" if flood else "to"]
+            need(entry["node"] == destination
+                 and entry["frame"] == arrival["frame"],
+                 f"forwarded frame {number} does not match its arrival")
+            copies[key] -= 1
 
     # ---- what a node handled against what the harness wrote to its link
     fed = {}                                     # (node, boot, step index) -> log index

@@ -15,14 +15,7 @@
    an executable: `node init <node> <nodes>` prints the initial state, and with no
    arguments it reads one input vector per line and prints one output per line. */
 #define _POSIX_C_SOURCE 200809L
-#include <ctype.h>
-#include <errno.h>
-#include <inttypes.h>
-#include <setjmp.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
 enum { LIMIT = 65536, SLOTS = /* SLOTS */, INIT_SLOTS = /* INIT SLOTS */ };
 #define NUM_MAX INT64_C(2305843009213693951)
@@ -30,23 +23,39 @@ enum { LIMIT = 65536, SLOTS = /* SLOTS */, INIT_SLOTS = /* INIT SLOTS */ };
 static const int64_t *input;
 static int64_t *output;
 static int64_t emitted, capacity;
+#ifdef __wasm__
+/* Freestanding WebAssembly: no libc and no imports. A failure records its code
+   and executes `unreachable`; the embedder reads node_failure() and discards
+   the instance. See tool/wasm.py for the exported memory protocol. */
+static int32_t failed;
+#define FAIL(code) (failed = (code), __builtin_trap())
+#else
+#include <ctype.h>
+#include <errno.h>
+#include <inttypes.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 static sigjmp_buf failure;      /* jumped to without the signal mask, see run() */
+#define FAIL(code) siglongjmp(failure, (code))
+#endif
 /* BANKS */
 
-#define TRAP() siglongjmp(failure, 1)
+#define TRAP() FAIL(1)
 
 static int64_t read_at(const int64_t *values, int64_t length, int64_t index) {
-    if (index < 0 || index >= length) siglongjmp(failure, 2);
+    if (index < 0 || index >= length) FAIL(2);
     return values[index];
 }
 
 static void write_at(int64_t *values, int64_t index, int64_t value) {
-    if (index < 0 || index >= LIMIT) siglongjmp(failure, 2);
+    if (index < 0 || index >= LIMIT) FAIL(2);
     values[index] = value;
 }
 
 static void emit(int64_t value) {
-    if (emitted == capacity) siglongjmp(failure, 3);
+    if (emitted == capacity) FAIL(3);
     output[emitted++] = value;
 }
 
@@ -70,9 +79,18 @@ static int64_t op_sub(int64_t a, int64_t b) {
 }
 
 static int64_t op_mul(int64_t a, int64_t b) {
+#ifdef __wasm__
+    /* The freestanding wasm target has no compiler runtime for a wide multiply. */
+    uint64_t x = a < 0 ? -a : a;
+    uint64_t y = b < 0 ? -b : b;
+    uint64_t limit = (a < 0) != (b < 0) ? -NUM_MIN : NUM_MAX;
+    if (y && x > limit / y) TRAP();
+    return a * b;
+#else
     int64_t r;
     if (__builtin_mul_overflow(a, b, &r)) TRAP();
     return exact(r);
+#endif
 }
 
 /* (shen.mod A B) as Shen defines it: A when B > A; otherwise B must be positive, and Shen
@@ -115,10 +133,14 @@ static int64_t run(void (*program)(int64_t), const int64_t *in, int64_t count, i
     output = out;
     emitted = 0;
     capacity = limit;
+#ifdef __wasm__
+    failed = 0;
+#else
     /* A trap unwinds to here. The signal mask is not saved: setjmp saves it on macOS,
        which is a system call on every step (measured: about 215 ns of a 240 ns step). */
     int code = sigsetjmp(failure, 0);
     if (code) return -code;
+#endif
     program(count);
     return emitted;
 }
@@ -131,6 +153,19 @@ int64_t node_init(int64_t node, int64_t nodes, int64_t *out, int64_t limit) {
     int64_t in[2] = {node, nodes};
     return run(evaluate_init, in, 2, out, limit);
 }
+#ifdef __wasm__
+static int64_t wasm_in[LIMIT], wasm_out[LIMIT];
+__attribute__((export_name("node_in"))) int64_t *node_in(void) { return wasm_in; }
+__attribute__((export_name("node_out"))) int64_t *node_out(void) { return wasm_out; }
+__attribute__((export_name("node_failure"))) int32_t node_failure(void) { return failed; }
+__attribute__((export_name("node_call"))) int64_t node_call(int64_t count) {
+    if (count < 0 || count > LIMIT) return -2;
+    return node_step(wasm_in, count, wasm_out, LIMIT);
+}
+__attribute__((export_name("node_boot"))) int64_t node_boot(int64_t node, int64_t nodes) {
+    return node_init(node, nodes, wasm_out, LIMIT);
+}
+#endif
 
 #ifdef NODE_MAIN
 static int64_t row[LIMIT], result[LIMIT];

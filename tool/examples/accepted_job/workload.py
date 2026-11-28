@@ -12,6 +12,7 @@ at all, and the third is what `full` is for.
 from ...sim import Workload
 
 KEYS, DIGESTS = (7, 8, 9), (11, 22)
+KEY = KEYS[0]
 
 
 class Clients(Workload):

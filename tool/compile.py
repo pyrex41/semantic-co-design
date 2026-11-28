@@ -14,7 +14,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from specializer.backend import generate, normalize, LIMITS
+from specializer.backend import generate, normalize
 from .pe import (Cons, Node, Specializer, Unsupported, assemble, items_of, kind_of, parse,
                  sequence)
 from .schema import Schema
@@ -124,18 +124,14 @@ def specialize_init(schema, source=None, *, specializer=Specializer, **limits):
 
 def lower(tree, slots):
     """IR to (normalized tree, the C statements of its body)."""
-    saved = dict(LIMITS)
-    LIMITS.update(slots=max(slots, 1), depth=DEPTH)
     try:
-        tree = normalize(tree)
+        tree = normalize(tree, 0, (max(slots, 1), DEPTH))
     except (ValueError, RecursionError) as error:
         if isinstance(error, Unsupported):
             raise
         raise Unsupported(f"the residual program cannot be lowered: {error} (nesting is "
                           f"limited to {DEPTH}, for example by a chain of that many clauses)"
                           ) from None
-    finally:
-        LIMITS.update(saved)
     try:
         body = generate(tree, template="/* PROGRAM */", slots=max(slots, 1), depth=DEPTH,
                         checked=True)
@@ -235,6 +231,11 @@ def build(schema, directory, source=None, *, name="node", executable=True, **lim
         subprocess.run([*clang, "-DNODE_MAIN", "-o", str(program)], check=True, timeout=300)
     stats = {"ir_nodes": size(tree), "slots": slots, "blocks": blocks,
              "c_lines": code.count("\n")}
+    if os.environ.get("NODE_TARGET") == "wasm":
+        from .wasm import Wasm, link
+        module = link(directory / f"{name}.c", directory / f"{name}.wasm", 2 * DEPTH)
+        stats["wasm_bytes"] = module.stat().st_size
+        return Wasm(schema, module, program, stats)
     return Native(schema, library, program, stats)
 
 
