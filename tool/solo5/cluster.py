@@ -317,17 +317,19 @@ class Cluster:
 
     # ---- the client
 
-    def operation(self, op, sends=4, patience=600.0):
+    def operation(self, op, sends=4, patience=600.0, *, target=None):
         """One put or get, under the next request number, sent to whoever leads; sent
-        again, under the same number, while there is no `ok` for it. Returns the reply."""
+        again, under the same number, while there is no `ok` for it. A target pins
+        the request to one node. Returns the reply."""
         self.requests += 1
         number = self.requests
         event = ["put", number, op[1], op[2]] if op[0] == "put" else ["get", number, op[1]]
         for _ in range(sends):
-            self.wait(lambda: self.leader() is not None or number in self.replies, "a leader")
+            if target is None:
+                self.wait(lambda: self.leader() is not None or number in self.replies, "a leader")
             if number in self.replies:
                 break
-            node = self.leader()
+            node = self.leader() if target is None else target
             data = frame(self.schema, event)
             entry = self.note("request", node=node, event=event, frame=data.hex())
             entry["sent"] = self.links[node].send(data)
@@ -336,6 +338,7 @@ class Cluster:
         return self.replies.get(number)
 
     def play(self, moves):
+        isolated = None
         for node in range(self.n):
             self.boot(node)
         for move in moves:
@@ -347,6 +350,10 @@ class Cluster:
                 self.wait(lambda: self.leader() is not None, "a leader")
             elif kind == "op":
                 self.operation(move[1], **(move[2] if len(move) > 2 else {}))
+            elif kind == "probe-isolated":
+                if isolated is None:
+                    raise RunError("probe needs an isolated node")
+                self.operation(move[1], sends=1, target=isolated)
             elif kind == "kill":
                 node = self.pick(move[1])
                 self.mark = self.led
@@ -364,12 +371,13 @@ class Cluster:
                     hold = (low + self.seed % (high - low + 1), self.rng.randint(1, 2))
                 self.boot(self.pick(move[1]), hold)
             elif kind == "isolate":
-                alone = self.pick(move[1])
+                isolated = self.pick(move[1])
                 self.mark = self.led
                 self.blocked = {(a, b) for a in range(self.n) for b in range(self.n)
-                                if (a == alone) != (b == alone)}
-                self.note("cut", alone=alone)
+                                if (a == isolated) != (b == isolated)}
+                self.note("cut", alone=isolated)
             elif kind == "heal":
+                isolated = None
                 self.blocked = set()
                 self.note("heal")
             elif kind == "run":

@@ -43,6 +43,7 @@ REQUIRED = {
     "raft~claims-another-sender": "on the node's link is",
     "raft~swallows-send": "frames on its link",
     "raft~recovery-forgets-vote": "inv.recovery-restores-the-disk",
+    "raft~local-get": "linearizability",
 }
 SOURCES = ("cluster.py", "cluster_compare.py", "cluster_scenarios.py", "run.py", "compare.py",
            "emit.py", "driver.c", "host.c")
@@ -133,9 +134,16 @@ def shown(name, record, trace):
         require(len(answered) == want["answered"],
                 f"{name} seed {record['seed']}: {len(answered)} of {want['answered']} operations "
                 f"were answered: {answered}")
-        gets = {request: answered[request] for request in want["gets"]}
+        gets = {request: answered.get(request) for request in want["gets"]}
         require(gets == want["gets"], f"{name} seed {record['seed']}: the gets returned {gets}, "
                                       f"the scenario requires {want['gets']}")
+    for request in want.get("unanswered", ()):
+        isolated = next(entry["alone"] for entry in log if entry["what"] == "cut")
+        probe = ("get", request, 0)
+        require(any(step["kind"] == "deliver" and step["node"] == isolated
+                    and tuple(step["event"]) == probe for step in trace["steps"]),
+                f"{name}: isolated node {isolated} did not handle the stale-read probe")
+        require(request not in answered, f"{name}: isolated node answered request {request}")
     return len(ops), len(answered)
 
 
@@ -170,6 +178,9 @@ def unedited(label, records, natives, report):
                 total[key] += facts["counts"][key]
             traces.append((where, trace))
         require(lone == per["steps"], f"{label}: {name}: steps compared alone and together differ")
+        for fault in {"partition-heals": ("cut",), "lossy-links": ("drop", "dup", "floods"),
+                      "lossy-kills-and-cuts": ("cut", "drop", "dup", "floods")}.get(name, ()):
+            require(per[fault] > 0, f"{label}: {name}: no {fault} observed across the runs")
         lines.append(f"{name}: {per['steps']} steps, {per['delivered']} messages handled, "
                      f"{per['drop']} dropped, {per['dup']} doubled, {per['cut']} cut, "
                      f"{per['floods']} misdelivered, {per['crashes'] + per['cuts']} kills "

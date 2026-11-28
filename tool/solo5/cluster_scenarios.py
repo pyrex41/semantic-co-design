@@ -20,6 +20,8 @@ term: who leads is whatever the run made of it.
                              to B with the seed; ["kill", "held"] waits for that and kills it
     ["isolate", WHO]         cut every frame between WHO and the two others, both ways
     ["heal"]                 end the cut
+    ["probe-isolated", ["get", K]]
+                             send to the isolated node once and wait for a reply or timeout
     ["succession"]           wait until a node leads a later term than any node led when
                              the last kill or cut was made
     ["run", MS]              let the cluster run
@@ -106,10 +108,10 @@ SCENARIOS = {
         CALM, ["leader"], put(0, 11), ["kill", "follower"], put(1, 13),
         ["boot", "down", "hold", [4, 7]], ["kill", "held"], ["boot", "down"], ["run", 600],
         ["kill", "leader"], ["succession"], get(1), get(0), ["run", 200]]},
-    # The leader is cut off; the others elect one and take a write; the cut ends.
+    # The isolated old leader must not answer a read after the new leader's write.
     "partition-heals": {"image": "raft", "moves": [
         CALM, ["leader"], put(0, 11), ["isolate", "leader"], ["succession"], put(0, 12),
-        ["heal"], ["run", 600], get(0), ["run", 200]]},
+        ["probe-isolated", ["get", 0]], ["heal"], ["run", 600], get(0), ["run", 200]]},
     # Frames between nodes are dropped, duplicated and delayed.
     "lossy-links": {"image": "raft", "moves": [
         LOSSY, ["leader"], put(0, 11), get(0), put(1, 13), put(0, 12), get(0), ["run", 200]]},
@@ -129,7 +131,8 @@ EXPECT = {
     "kill-the-leader": {"gets": {3: 11, 5: 12, 6: 13}, "answered": 6, "kills": 1, "restarts": 0, "cuts": 0},
     "restart-from-disk": {"gets": {3: 13, 4: 11}, "answered": 4, "kills": 2, "restarts": 1, "cuts": 0},
     "kill-inside-a-step": {"gets": {3: 13, 4: 11}, "answered": 4, "kills": 3, "restarts": 2, "cuts": 0},
-    "partition-heals": {"gets": {3: 12}, "answered": 3, "kills": 0, "restarts": 0, "cuts": 1},
+    "partition-heals": {"gets": {4: 12}, "unanswered": {3},
+                        "answered": 3, "kills": 0, "restarts": 0, "cuts": 1},
     "lossy-links": {"gets": {2: 11, 5: 12}, "answered": 5, "kills": 0, "restarts": 0, "cuts": 0},
     "lossy-kills-and-cuts": {"gets": None, "answered": None, "kills": 1, "restarts": 1, "cuts": 1},
 }
