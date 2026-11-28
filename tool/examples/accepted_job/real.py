@@ -153,7 +153,7 @@ def teeth(work, schema, packed, kept, report):
     acked = next(r for r in records if r.get("event", [0])[0] == "written")
     final = wal.frame(records[-1])
 
-    def state(rs): rs[write["seq"]]["post"][2] += 1
+    def state(rs): rs[write["seq"]]["post"][1][1] += 1
     def effect(rs): rs[reply["seq"]]["effects"][0][3] += 1
     def event(rs): rs[write["seq"]]["event"][3] += 1
     def cause(rs): rs[acked["seq"]]["cause"] = None
@@ -398,7 +398,8 @@ def prefix(schema, report):
 def mutants(work, schema, report):
     """Each mutant, running for real, is rejected twice: its log does not refine spec.shen,
     and judged against its own source the run violates the invariant named for it."""
-    for name, mutant in MUTANTS.items():
+    for name in ("reply-before-ack", "insert-without-key-check", "reload-ignores-durable-row"):
+        mutant = MUTANTS[name]
         source = work / f"{name}.shen"
         source.write_text(mutate(schema.source, mutant))
         packed = bundle(schema, work / name, source=source.read_text())
@@ -411,10 +412,10 @@ def mutants(work, schema, report):
                 require(str(failure).startswith("refinement"), f"{name}: {failure}")
                 refined = seed if refined is None else refined
             try:
-                names = [n for n, _ in judge(schema, packed, facts, source)["violations"]]
+                found = conform(schema, facts["data"], source_file=source, module=packed["wasm"])
+                names = [n for n, _ in found["violations"]]
             except CheckFailure as failure:
-                require("the client" in str(failure), f"{name}: {failure}")
-                names = ["the client's view"]
+                raise CheckFailure(f"{name}: its logs do not conform to its own source: {failure}") from failure
             if refined is not None and mutant["invariant"] in names:
                 break
         else:

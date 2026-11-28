@@ -4,7 +4,7 @@ The seeded schedule of tool/sim asks a random.Random three kinds of question:
 which enabled action is next, what integer an action draws, and (by running to
 quiescence) when to stop. Here a Hegel test case answers all three, so Hegel
 generates the schedule, the faults and the workload, and its shrinker minimizes
-a failing run. What comes out is still a sim-trace/1 record: it replays through
+a failing run. What comes out is still a sim-trace/2 record: it replays through
 sim.replay with no Hegel in sight.
 
     HegelDraw                 the integers inside an action
@@ -27,7 +27,7 @@ import time
 import hegel
 from hegel import generators as gs
 
-from . import Divergence, Draw, SimError, dumps, record, script, start
+from . import Divergence, Draw, attempt, dumps, idle, start
 from . import replay as replay_steps
 
 STEP = 0x73696D2D73746570            # span label of one schedule step
@@ -104,57 +104,35 @@ def pick(tc, world, actions):
     return None
 
 
-def case(tc, native, workload, prof, inits):
-    """One schedule, every choice drawn from `tc`. The trace ends "quiescent", "max_steps",
-    "error: ..." or, when Hegel chose to stop early, with no end (as a scripted trace).
-
-    Returns (trace, trap). A sim-trace/1 record has no step for an action that raised a
-    SimError, so `trap` is that [action, draws], or None when the trace has no error."""
-    world, trace = start(native, workload, prof, inits, None)
-    trap = None
-    try:
-        while len(trace["steps"]) < prof["max_steps"]:
-            # One span per step, with the decision to go on inside it, so the shrinker
-            # can delete a step whole.
-            tc.start_span(STEP)
-            try:
-                if not flag(tc, MORE_RATE):
-                    break
-                action = pick(tc, world, world.enabled())
-                if action is None:
-                    trace["end"] = "quiescent"
-                    break
-                draw = HegelDraw(tc, prof)
-                rec = world.apply(action, draw)
-                trace["steps"].append(record(world, len(trace["steps"]), action, draw.used, rec))
-            finally:
-                tc.stop_span()
-        else:
-            trace["end"] = "max_steps"
-    except SimError as error:
-        trace["end"] = f"error: {error}"
-        trap = [action, draw.used]
-    return json.loads(dumps(trace)), json.loads(json.dumps(trap))
+def case(tc, native, workload, prof):
+    """One scripted trace, with every schedule choice drawn from `tc`."""
+    world, trace = start(native, workload, prof, None)
+    while len(trace["steps"]) < prof["max_steps"]:
+        # Include the decision to continue in the span, so Hegel can delete a whole step.
+        tc.start_span(STEP)
+        try:
+            if not flag(tc, MORE_RATE):
+                break
+            action = pick(tc, world, world.enabled())
+            if action is None or not attempt(world, trace, action, HegelDraw(tc, prof)):
+                break
+        finally:
+            tc.stop_span()
+    if trace["end"] is None:
+        trace["end"] = "quiescent" if idle(world) else "open"
+    trace = json.loads(dumps(trace))
+    last = trace["steps"][-1]
+    trap = [last["action"], last["draws"]] if last["kind"] == "error" else None
+    return trace, trap
 
 
-def replay(native, workload, inits, trace, trap=None):
-    """sim.replay, and for a trace that ends in an error the step that trapped as well.
-
-    sim.replay re-executes the recorded steps, which for an error trace are only the steps
-    before the trap, and takes the recorded `end` on trust. With `trap` (the [action, draws]
-    that falsify returns) the trapping action is applied after them and must raise the
-    recorded error. Raises sim.Divergence otherwise."""
-    errored = (trace["end"] or "").startswith("error: ")
-    if errored != (trap is not None):
-        raise Divergence("a trap goes with a trace that ends in an error, and only with one")
-    again = replay_steps(native, workload, inits, trace)
-    if trap is not None:
-        actions = [(s["action"], s["draws"]) for s in trace["steps"] if s["action"] != ["boot"]]
-        again = script(native, workload, trace["profile"], inits, actions + [tuple(trap)],
-                       seed=trace["seed"])
-        if dumps(again) != dumps(trace):
-            raise Divergence(f"the trapping step ends {again['end']!r}, not {trace['end']!r}")
-    return again
+def replay(native, workload, trace, trap=None):
+    """Replay a generated trace, verifying the separately reported trapping action."""
+    last = trace["steps"][-1]
+    expected = [last["action"], last["draws"]] if last["kind"] == "error" else None
+    if trap != expected:
+        raise Divergence("the trapping action does not match the trace")
+    return replay_steps(native, workload, trace)
 
 
 class Violation(AssertionError):
@@ -165,7 +143,7 @@ class Violation(AssertionError):
         self.trace, self.trap = trace, trap
 
 
-def falsify(native, workload, prof, inits, *, invariants=None, traps=True, cases=100, seed=0,
+def falsify(native, workload, prof, *, invariants=None, traps=True, cases=100, seed=0,
             shrink=True):
     """Run `cases` Hegel-generated schedules against the compiled step and Shen invariants.
 
@@ -221,7 +199,7 @@ def falsify(native, workload, prof, inits, *, invariants=None, traps=True, cases
 
     def test(tc):
         counts["executions"] += 1
-        trace, trap = case(tc, native, workload, prof, inits)
+        trace, trap = case(tc, native, workload, prof)
         names = failures(trace)
         if names and not target:
             target.append(names[0])

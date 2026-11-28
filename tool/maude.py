@@ -23,6 +23,7 @@ from .pe import PRELUDE_SOURCE, Call, Cons, Text, Unsupported, is_variable, pars
 VALUES = """fmod SHEN-VALUE is
   protecting INT .
   protecting QID .
+  protecting EXT-BOOL .
   sort Val .
   op i : Int -> Val [ctor] .
   op q : Qid -> Val [ctor] .
@@ -34,9 +35,29 @@ VALUES = """fmod SHEN-VALUE is
   op shen.error : ~> Val .
   eq int(i(N:Int)) = N:Int .
   eq bool(b(B:Bool)) = B:Bool .
+  --- A Shen error is a term with no normal form of sort Val, and every operator below
+  --- is strict, so an argument that is an error leaves the whole term stuck.
+  --- Integers are exact from -2^61 to 2^61 - 1 and arithmetic outside that is an error.
+  op num : Int ~> Val .
+  ceq num(N:Int) = i(N:Int)
+   if N:Int >= -2305843009213693952 /\\ N:Int <= 2305843009213693951 .
+  --- shen.mod as the kernel defines it. A when B > A. Otherwise B must be positive and
+  --- the first B * 2^k above A must be exact, and the answer is the remainder.
+  op top : Int Int -> Int .
+  eq top(A:Int, M:Int) = if M:Int > A:Int then M:Int else top(A:Int, 2 * M:Int) fi .
+  op smod : Int Int ~> Int .
+  ceq smod(A:Int, B:Int) = A:Int if B:Int > A:Int .
+  ceq smod(A:Int, B:Int) = A:Int rem B:Int
+   if B:Int > 0 /\\ B:Int <= A:Int /\\ top(A:Int, B:Int) <= 2305843009213693951 .
+  --- Division where the quotient is an integer. Shen answers an inexact one with a float.
+  op sdiv : Int Int ~> Int .
+  ceq sdiv(A:Int, B:Int) = A:Int quo B:Int if B:Int =/= 0 /\\ A:Int rem B:Int == 0 .
+  op same : Val Val -> Val .
+  eq same(X:Val, Y:Val) = b(X:Val == Y:Val) .
 endfm
 """
-INFIX = {"+": "+", "-": "-", "*": "*", "/": "quo", "shen.mod": "rem"}
+ARITHMETIC = {"+": "int({}) + int({})", "-": "int({}) - int({})", "*": "int({}) * int({})",
+              "/": "sdiv(int({}), int({}))", "shen.mod": "smod(int({}), int({}))"}
 COMPARE = {"<": "<", ">": ">", "<=": "<=", ">=": ">="}
 
 
@@ -68,8 +89,9 @@ class Translator:
 
     def pattern(self, pattern, fresh):
         if pattern == "_" and type(pattern) is str:
-            fresh[0] += 1
-            return f"W{fresh[0]}:Val"
+            # A Shen variable starts with an upper-case letter, so this name is free.
+            fresh.append(f"w{len(fresh)}:Val")
+            return fresh[-1]
         if is_variable(pattern):
             return f"{pattern}:Val"
         if isinstance(pattern, Cons):
@@ -113,9 +135,9 @@ class Translator:
         if name == "not":
             return f"b(not bool({parts[0]}))"
         if name == "=":
-            return f"b({parts[0]} == {parts[1]})"
-        if name in INFIX:
-            return f"i(int({parts[0]}) {INFIX[name]} int({parts[1]}))"
+            return f"same({parts[0]}, {parts[1]})"
+        if name in ARITHMETIC:
+            return f"num({ARITHMETIC[name].format(*parts)})"
         if name in COMPARE:
             return f"b(int({parts[0]}) {COMPARE[name]} int({parts[1]}))"
         return f"f.{name}({', '.join(parts)})" if parts else f"f.{name}"
@@ -129,18 +151,27 @@ class Translator:
         self.equations.append(f"  eq {call(f'f.{name}', generic)} = {call(f'f.{name}.0', generic)} .")
         for n, (patterns, guard, body) in enumerate(clauses):
             self.ops.append(f"  op f.{name}.{n} : {sort}")
-            fresh = [0]
-            scope = []
+            wild, scope = [], []
             for pattern in patterns:
                 self.variables(pattern, scope)
-            left = call(f"f.{name}.{n}", ", ".join(self.pattern(p, fresh) for p in patterns))
+            matched = ", ".join(self.pattern(p, wild) for p in patterns)
+            left = call(f"f.{name}.{n}", matched)
             right = self.expr(body, scope)
+            following = call(f"f.{name}.{n + 1}", matched) if n + 1 < len(clauses) else "shen.error"
             if guard is None:
                 self.equations.append(f"  eq {left} = {right} .")
             else:
-                self.equations.append(
-                    f"  ceq {left} = {right} if bool({self.expr(guard, scope)}) = true .")
-            if n + 1 < len(clauses):    # the next clause is tried only when this one fails
+                # Once the patterns match, the guard decides: true takes this clause, false
+                # goes on to the next, and a guard that is an error is an error (stuck).
+                bound = ", ".join([f"{v}:Val" for v in scope] + wild)
+                test = f"g.{name}.{n}"
+                self.ops.append(f"  op {test} : {'Val ' * (len(scope) + len(wild) + 1)}~> Val .")
+                with_guard = lambda value: f"{test}({', '.join(filter(None, [value, bound]))})"
+                self.equations += [
+                    f"  eq {left} = {with_guard(self.expr(guard, scope))} .",
+                    f"  eq {with_guard('b(true)')} = {right} .",
+                    f"  eq {with_guard('b(false)')} = {following} ."]
+            if n + 1 < len(clauses):    # the next clause is tried when the patterns fail
                 self.equations.append(f"  eq {call(f'f.{name}.{n}', generic)} = "
                                       f"{call(f'f.{name}.{n + 1}', generic)} [owise] .")
 
@@ -170,7 +201,7 @@ ENVIRONMENT = """mod ENV is
   op lev : Int Val -> Thing [ctor] .        --- a local event; lost when the node crashes
   op out : Val -> Thing [ctor] .            --- an output on its way to the outside
   ops got dropped lostw : Val -> Thing [ctor] .
-  op rows : Int Val -> Thing [ctor] .
+  ops rows state : Int Val -> Thing [ctor] .
   op budget : Qid Nat -> Thing [ctor] .
   op noP : -> PSet [ctor] .
   op px : Val -> PSet [ctor] .
@@ -234,7 +265,7 @@ ENVIRONMENT = """mod ENV is
   rl [lost] : { ev(I, E) down(I) R } => { down(I) R } .
   rl [sync] : { node(I, S) disk(I, Rows, cons(cons(T, W), PW)) R }
            => { node(I, S) disk(I, put(W, Rows), PW) %ACK% R } .
-  rl [output] : { out(V) R } => { got(V) R } .
+%OUTPUT%
   rl [drop-out] : { out(V) budget('drop, s(N)) R } => { dropped(V) budget('drop, N) R } .
   rl [drop-ev] : { ev(I, E) budget('drop, s(N)) R } => { dropped(E) budget('drop, N) R } .
   rl [dup-out] : { out(V) budget('dup, s(N)) R } => { out(V) out(V) budget('dup, N) R } .
@@ -244,8 +275,8 @@ ENVIRONMENT = """mod ENV is
    if px(Pre) PS := allPrefixes(PW) .
 
   op obs : Soup -> Soup .                   --- what an outside observer can know
-  eq obs(node(I, S) R) = obs(R) .
-  eq obs(down(I) R) = obs(R) .
+  eq obs(node(I, S) R) = %SEEN% obs(R) .
+  eq obs(down(I) R) = %UNSEEN% obs(R) .
   eq obs(ev(I, E) R) = obs(R) .
   eq obs(lev(I, E) R) = obs(R) .
   eq obs(out(V) R) = obs(R) .
@@ -263,11 +294,16 @@ endm
 """
 
 
+OUTPUT = "  rl [output] : { out(V) R } => { got(V) R } ."
+
+
 def environment_module(schema, prof, workload):
     """Instantiate the environment for a manifest, an untimed profile and workload rules.
 
     `workload` is Maude text: declarations and rules over `{ ... }`, plus the equation-free
-    term for its initial things under the name given as `workload["init"]`.
+    term for its initial things under the name given as `workload["init"]`. A workload that
+    reacts to outputs (`Workload.deliver` in the simulator) gives its own rules for the
+    delivery of an output as `workload["output"]`; they replace the rule that only records it.
     """
     if prof["timed"]:
         raise ValueError("the Maude environment models the untimed profile only")
@@ -310,9 +346,9 @@ def environment_module(schema, prof, workload):
     restart = list_of(q(roles["restart"].tag)) if "restart" in roles else None
     steps = []
 
-    def delivery(label, taken, state, event, rest):
+    def delivery(label, taken, state, event, rest, when=""):
         """A step from `taken`, with and without a crash between two of its effects."""
-        result = f"cons(S', cons(Es, nil)) := {step(state, event)}"
+        result = f"cons(S', cons(Es, nil)) := {step(state, event)}{when}"
         steps.append(f"  crl [{label}] : {{ {taken} R }} => {{ app(I, Es, node(I, S') {rest}) }}\n"
                      f"   if {result} .")
         steps.append(
@@ -323,7 +359,16 @@ def environment_module(schema, prof, workload):
             f"   /\\ px(Pre2) PS2 := allPrefixes(PW) .")
 
     delivery("deliver", "ev(I, E) node(I, S)", "S", "E", "R")
-    delivery("local", "lev(I, E) node(I, S)", "S", "E", "R")
+    if "timer" in prof["budget"] and "timer" in roles:
+        # A bound on timer events: a timer is delivered only while the budget lasts.
+        effects += ["  op timer? : Val -> Bool .",
+                    f"  eq timer?(cons({q(roles['timer'].tag)}, Vs)) = true .",
+                    "  eq timer?(E) = false [owise] ."]
+        delivery("local", "lev(I, E) node(I, S)", "S", "E", "R", " /\\ timer?(E) = false")
+        delivery("timer", "lev(I, E) node(I, S) budget('timer, s(M:Nat))", "S", "E",
+                 "budget('timer, M:Nat) R", " /\\ timer?(E) = true")
+    else:
+        delivery("local", "lev(I, E) node(I, S)", "S", "E", "R")
     for label, taken in (("trap", "ev(I, E) node(I, S)"), ("trap-local", "lev(I, E) node(I, S)")):
         steps.append(f"  crl [{label}] : {{ {taken} R }} => trapped(I, S, E) "
                      f"if not ok({step('S', 'E')}) .")
@@ -349,12 +394,17 @@ def environment_module(schema, prof, workload):
                if "disk-read-result" in roles else "nil")
     soup = " ".join([*(f"node({n}, {init(n)}) disk({n}, nil, nil)" for n in range(prof["nodes"])),
                      *(f"budget('{name}, {prof['budget'][name]})" for name in ("crash", "drop", "dup")),
+                     *([f"budget('timer, {prof['budget']['timer']})"] if "timer" in prof["budget"]
+                       else []),
                      workload["init"]])
     for node in range(prof["nodes"]):
         soup = f"boot({node}, {soup})"
     out = ENVIRONMENT
     for marker, text in (("EFFECTS", "\n".join(effects)), ("STEPS", "\n".join(steps)),
                          ("ACK", ack), ("MISSING", missing), ("BOOT", boot),
+                         ("OUTPUT", workload.get("output", OUTPUT)),
+                         ("SEEN", "state(I, S)" if prof["observe_states"] else "none"),
+                         ("UNSEEN", "state(I, q('down))" if prof["observe_states"] else "none"),
                          ("WORKLOAD", workload["rules"]), ("INIT", soup)):
         if out.count(f"%{marker}%") != 1:
             raise AssertionError(marker)

@@ -88,10 +88,12 @@ def normalize(tree, depth=0, limits=LIMITS):
     return [op,condition,*branches]
 
 
-def lower_c_body(program, *, trap="exit(2);", slots=1024, depth=128):
+def lower_c_body(program, *, trap="exit(2);", slots=1024, depth=128, checked=False):
     """Return C statements and the scratch bank IDs required by the program.
 
     The statements index `slots[0 .. slots-1]`: the caller's driver must declare that many.
+    With `checked`, arithmetic is lowered to the driver's op_add, op_sub, op_mul,
+    op_div and op_mod helpers.
     """
     program = normalize(program, 0, (slots, depth))
     banks = set()
@@ -110,6 +112,8 @@ def lower_c_body(program, *, trap="exit(2);", slots=1024, depth=128):
             return f"read_at(bank_{args[0]}, LIMIT, {c_expr(args[1])})"
         if op == "u32":
             return f"((int64_t)(uint32_t){c_expr(args[0])})"
+        if checked and op in ("add","sub","mul","div","mod"):
+            return f"op_{op}({c_expr(args[0])}, {c_expr(args[1])})"
         sign = ARITHMETIC[op][0] if op in ARITHMETIC else {"div":"/","mod":"%"}[op]
         return f"({c_expr(args[0])} {sign} {c_expr(args[1])})"
 
@@ -142,10 +146,10 @@ def lower_c_body(program, *, trap="exit(2);", slots=1024, depth=128):
     return lines, sorted(banks)
 
 
-def generate(program, *, template=None, slots=1024, depth=128):
+def generate(program, *, template=None, slots=1024, depth=128, checked=False):
     """Lower to C. A caller may supply its own driver template, slot count and nesting bound."""
     lines, banks = lower_c_body(program, trap="exit(2);" if template is None else "TRAP();",
-                                slots=slots, depth=depth)
+                                slots=slots, depth=depth, checked=checked)
     declarations = [f"static int64_t bank_{b}[LIMIT];" for b in banks]
     resets = [f"    memset(bank_{b}, 0, sizeof bank_{b});" for b in banks]
     if template is None:

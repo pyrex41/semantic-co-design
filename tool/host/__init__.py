@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 
-from ..compile import DEPTH, build, initial_state
+from ..compile import DEPTH, build
 from ..wasm import link
 from . import wal
 
@@ -28,11 +28,11 @@ ROOT = Path(__file__).parents[2]
 def bundle(schema, directory, nodes=1, source=None):
     """Compile the specification to <directory>/node.wasm next to a copy of the manifest."""
     directory = Path(directory)
-    build(schema, directory, source)
+    native = build(schema, directory, source)
     link(directory / "node.c", directory / "node.wasm", 2 * DEPTH)
     (directory / "node.json").write_text(json.dumps(schema.manifest))
     return {"manifest": str(directory / "node.json"), "wasm": str(directory / "node.wasm"),
-            "inits": [initial_state(schema, node, nodes, source) for node in range(nodes)]}
+            "inits": [native.init(node, nodes) for node in range(nodes)]}
 
 
 def free_ports(count):

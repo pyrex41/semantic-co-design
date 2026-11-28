@@ -1,27 +1,34 @@
-/* Native ABI of a compiled node step.
+/* Native ABI of a compiled node.
 
+   int64_t node_init(int64_t node, int64_t nodes, int64_t *out, int64_t capacity)
    int64_t node_step(const int64_t *in, int64_t count, int64_t *out, int64_t capacity)
 
-   in:  state leaves, event tag, event fields (zero padded); `count` integers.
-   out: new state leaves, effect count, then tag and fields of each effect.
-   Returns the number of integers written, or a negative code: -1 the
-   specification has no result for this state and event, -2 a read outside the
-   input, -3 more output than `capacity`. The function keeps no state between
-   calls. Built with -DNODE_MAIN the same code is a line-oriented executable. */
-#define _POSIX_C_SOURCE 200809L   /* getline and ssize_t under -std=c11 with glibc */
+   node_init writes the state leaves of (<init> node nodes): the memory a node has
+   when it boots and after every crash.
+   node_step: in is state leaves, event tag, event fields (zero padded), `count`
+   integers; out is new state leaves, effect count, then tag and fields of each effect.
+   Both return the number of integers written, or a negative code: -1 the
+   specification has no result (a Shen error, including integer overflow), -2 a
+   read outside the input, -3 more output than `capacity`, -4 an input integer
+   outside [-2^61, 2^61 - 1], the range in which Shen integers are exact. The
+   functions keep no state between calls. Built with -DNODE_MAIN the same code is
+   an executable: `node init <node> <nodes>` prints the initial state, and with no
+   arguments it reads one input vector per line and prints one output per line. */
+#define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
 
-enum { LIMIT = 65536, SLOTS = /* SLOTS */ };
+enum { LIMIT = 65536, SLOTS = /* SLOTS */, INIT_SLOTS = /* INIT SLOTS */ };
+#define NUM_MAX INT64_C(2305843009213693951)
+#define NUM_MIN (-NUM_MAX - 1)
 static const int64_t *input;
 static int64_t *output;
 static int64_t emitted, capacity;
-
 #ifdef __wasm__
 /* Freestanding WebAssembly: no libc and no imports. A failure records its code
    and executes `unreachable`; the embedder reads node_failure() and discards
    the instance. See tool/wasm.py for the exported memory protocol. */
 static int32_t failed;
-#define longjmp(target, code) (failed = (code), __builtin_trap())
+#define FAIL(code) (failed = (code), __builtin_trap())
 #else
 #include <ctype.h>
 #include <errno.h>
@@ -30,62 +37,157 @@ static int32_t failed;
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-static jmp_buf failure;
+static sigjmp_buf failure;      /* jumped to without the signal mask, see run() */
+#define FAIL(code) siglongjmp(failure, (code))
 #endif
 /* BANKS */
 
-#define TRAP() longjmp(failure, 1)
+#define TRAP() FAIL(1)
 
 static int64_t read_at(const int64_t *values, int64_t length, int64_t index) {
-    if (index < 0 || index >= length) longjmp(failure, 2);
+    if (index < 0 || index >= length) FAIL(2);
     return values[index];
 }
 
 static void write_at(int64_t *values, int64_t index, int64_t value) {
-    if (index < 0 || index >= LIMIT) longjmp(failure, 2);
+    if (index < 0 || index >= LIMIT) FAIL(2);
     values[index] = value;
 }
 
 static void emit(int64_t value) {
-    if (emitted == capacity) longjmp(failure, 3);
+    if (emitted == capacity) FAIL(3);
     output[emitted++] = value;
+}
+
+/* Arithmetic with Shen's meaning. A result outside the exact range is an error in
+   Shen ("integer overflow"), so it is a trap here; nothing wraps. */
+static int64_t exact(int64_t value) {
+    if (value < NUM_MIN || value > NUM_MAX) TRAP();
+    return value;
+}
+
+static int64_t op_add(int64_t a, int64_t b) {
+    int64_t r;
+    if (__builtin_add_overflow(a, b, &r)) TRAP();
+    return exact(r);
+}
+
+static int64_t op_sub(int64_t a, int64_t b) {
+    int64_t r;
+    if (__builtin_sub_overflow(a, b, &r)) TRAP();
+    return exact(r);
+}
+
+static int64_t op_mul(int64_t a, int64_t b) {
+#ifdef __wasm__
+    /* The freestanding wasm target has no compiler runtime for a wide multiply. */
+    uint64_t x = a < 0 ? -a : a;
+    uint64_t y = b < 0 ? -b : b;
+    uint64_t limit = (a < 0) != (b < 0) ? -NUM_MIN : NUM_MAX;
+    if (y && x > limit / y) TRAP();
+    return a * b;
+#else
+    int64_t r;
+    if (__builtin_mul_overflow(a, b, &r)) TRAP();
+    return exact(r);
+#endif
+}
+
+/* (shen.mod A B) as Shen defines it: A when B > A; otherwise B must be positive, and Shen
+   doubles B until it exceeds A, which must itself stay exact; then the remainder. */
+static int64_t op_mod(int64_t a, int64_t b) {
+    if (b > a) return a;
+    if (b <= 0) TRAP();
+    if (a > NUM_MAX / 2)
+        for (int64_t m = b; m <= a; m *= 2)
+            if (m > NUM_MAX / 2) TRAP();
+    return a % b;
+}
+
+/* (/ (- A (shen.mod A B)) B), the only quotient the compiler accepts. */
+static int64_t op_div(int64_t a, int64_t b) {
+    if (b > a) {
+        if (b == 0) TRAP();
+        return 0;
+    }
+    (void)op_mod(a, b);
+    return a / b;
 }
 
 static void evaluate(int64_t count) {
     int64_t slots[SLOTS] = {0};
-    (void)write_at;
+    (void)write_at; (void)op_add; (void)op_sub; (void)op_mul; (void)op_mod; (void)op_div;
 /* PROGRAM */
 }
 
-int64_t node_step(const int64_t *in, int64_t count, int64_t *out, int64_t limit) {
+static void evaluate_init(int64_t count) {
+    int64_t slots[INIT_SLOTS] = {0};
+/* INIT PROGRAM */
+}
+
+static int64_t run(void (*program)(int64_t), const int64_t *in, int64_t count, int64_t *out,
+                   int64_t limit) {
+    for (int64_t i = 0; i < count; ++i)
+        if (in[i] < NUM_MIN || in[i] > NUM_MAX) return -4;
     input = in;
     output = out;
     emitted = 0;
     capacity = limit;
-#ifndef __wasm__
-    int code = setjmp(failure);
+#ifdef __wasm__
+    failed = 0;
+#else
+    /* A trap unwinds to here. The signal mask is not saved: setjmp saves it on macOS,
+       which is a system call on every step (measured: about 215 ns of a 240 ns step). */
+    int code = sigsetjmp(failure, 0);
     if (code) return -code;
 #endif
-    evaluate(count);
+    program(count);
     return emitted;
 }
 
+int64_t node_step(const int64_t *in, int64_t count, int64_t *out, int64_t limit) {
+    return run(evaluate, in, count, out, limit);
+}
+
+int64_t node_init(int64_t node, int64_t nodes, int64_t *out, int64_t limit) {
+    int64_t in[2] = {node, nodes};
+    return run(evaluate_init, in, 2, out, limit);
+}
 #ifdef __wasm__
 static int64_t wasm_in[LIMIT], wasm_out[LIMIT];
 __attribute__((export_name("node_in"))) int64_t *node_in(void) { return wasm_in; }
 __attribute__((export_name("node_out"))) int64_t *node_out(void) { return wasm_out; }
 __attribute__((export_name("node_failure"))) int32_t node_failure(void) { return failed; }
 __attribute__((export_name("node_call"))) int64_t node_call(int64_t count) {
-    failed = 0;
     if (count < 0 || count > LIMIT) return -2;
     return node_step(wasm_in, count, wasm_out, LIMIT);
+}
+__attribute__((export_name("node_boot"))) int64_t node_boot(int64_t node, int64_t nodes) {
+    return node_init(node, nodes, wasm_out, LIMIT);
 }
 #endif
 
 #ifdef NODE_MAIN
 static int64_t row[LIMIT], result[LIMIT];
 
-int main(void) {
+static void print(int64_t written) {
+    if (written < 0) {
+        printf("trap %" PRId64 "\n", -written);
+        return;
+    }
+    for (int64_t i = 0; i < written; ++i) {
+        if (i) putchar(' ');
+        printf("%" PRId64, result[i]);
+    }
+    putchar('\n');
+}
+
+int main(int argc, char **argv) {
+    if (argc == 4 && strcmp(argv[1], "init") == 0) {
+        print(node_init(strtoimax(argv[2], NULL, 10), strtoimax(argv[3], NULL, 10), result, LIMIT));
+        return fflush(stdout) != 0 ? 2 : 0;
+    }
+    if (argc != 1) return 2;
     char *line = NULL;
     size_t size = 0;
     ssize_t bytes;
@@ -104,16 +206,7 @@ int main(void) {
             row[count++] = value;
             cursor = end;
         }
-        int64_t written = node_step(row, count, result, LIMIT);
-        if (written < 0) {
-            printf("trap %" PRId64 "\n", -written);
-        } else {
-            for (int64_t i = 0; i < written; ++i) {
-                if (i) putchar(' ');
-                printf("%" PRId64, result[i]);
-            }
-            putchar('\n');
-        }
+        print(node_step(row, count, result, LIMIT));
         if (fflush(stdout) != 0) return 2;
     }
     free(line);

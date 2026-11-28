@@ -44,7 +44,7 @@ import json
 from pathlib import Path
 import sys
 
-from .. import check, sim
+from .. import check, shen, sim
 from ..check import CheckFailure, require
 from ..schema import Schema
 from . import wal
@@ -93,7 +93,7 @@ def load(schema, node, nodes, directory, digests):
 
 def replay(schema, logs, inits, source_file):
     """(a) Each node's event sequence through the Shen source. Returns distinct pairs."""
-    steps, seen = [], {}
+    seen = {}
     for node, log in enumerate(logs):
         for record in log["records"]:
             if "boot" in record:
@@ -103,16 +103,17 @@ def replay(schema, logs, inits, source_file):
                 continue
             require(not first or record["event"] == [schema.roles["restart"].tag],
                     f"refinement: node {node} record {record['seq']}: a segment must begin with restart")
-            step = {"pre": state, "event": record["event"], "post": record["post"],
-                    "effects": record["effects"]}
-            # check.refinement compares one result per distinct (state, event).
-            key, result = sim.freeze((state, step["event"])), sim.freeze((step["post"], step["effects"]))
+            key = sim.freeze((state, record["event"]))
+            result = sim.freeze((record["post"], record["effects"]))
             require(seen.setdefault(key, result) == result,
                     f"refinement: node {node} record {record['seq']}: the same state and event "
                     f"gave two results")
-            steps.append(step)
             state, first = record["post"], False
-    return check.refinement(schema, [{"steps": steps}], inits, source_file=source_file)
+    calls = [f"({schema.step} {shen.term(state)} {shen.term(event)})" for state, event in seen]
+    for (state, event), result, source in zip(seen, seen.values(), shen.evaluate([source_file], calls)):
+        require(result == source, f"refinement: on state {state} and event {event}\n"
+                                  f"  logged {result}\n  shen   {source}")
+    return len(seen)
 
 
 def explain(schema, node, logs):
@@ -288,7 +289,9 @@ def conform(schema, directories, *, source_file=None, module=None, received=None
     digests = {"wasm": hashlib.sha256(Path(module).read_bytes()).hexdigest()} if module else {}
     nodes = len(directories)
     logs = [load(schema, node, nodes, d, digests) for node, d in enumerate(directories)]
-    inits = check.inits_of(schema, nodes, source_file.read_text())
+    values = shen.evaluate([source_file], [f"({schema.init} {node} {nodes})" for node in range(nodes)])
+    require(shen.TRAP not in values, "refinement: the Shen initial state traps")
+    inits = [schema.encode_state(value) for value in values]
     trace = interleave([explain(schema, node, logs) for node in range(nodes)])
     seen = sum(witnessed(schema, node, logs[node], outputs)
                for node, outputs in (received or {}).items())

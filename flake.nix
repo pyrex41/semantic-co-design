@@ -44,7 +44,7 @@
         accepted_job-reply-before-ack = p.node { example = "accepted_job"; mutant = "reply-before-ack"; };
         heartbeat = p.node { example = "heartbeat"; nodes = 2; };
         unkernel = nixpkgs.legacyPackages.${system}.callPackage ./nix/unkernel.nix { };
-      });
+      } // import ./tool/solo5/nix { pkgs = nixpkgs.legacyPackages.${system}; });
       nixosModules.default = ./nix/module.nix;
       devShells = eachSystem (system: {
         # Everything a check below is run with: the tool's environment, and Node with the pinned unkernel.
@@ -95,6 +95,45 @@
             python3 -m examples."$example".check
           done
           python3 -m experiments.branching_vm.check
+          touch "$out"
+        '';
+        sim-tool = nixpkgs.legacyPackages.${system}.runCommand "sim-tool" (environment system) ''
+          cd ${self}
+          python3 -m tool check kernel sim gossip
+          touch "$out"
+        '';
+        # A gate of its own rather than one more name on the line above: the check takes
+        # about six minutes, and other targets are being added next to it.
+        workflow = nixpkgs.legacyPackages.${system}.runCommand "workflow" (environment system) ''
+          cd ${self}
+          python3 -m tool check workflow
+          touch "$out"
+        '';
+        # The effect shim of tool/solo5 as a host process, against the simulator. The
+        # unikernels themselves need Linux and a tap device: see tool/solo5/README.md.
+        solo5-host = nixpkgs.legacyPackages.${system}.runCommand "solo5-host" (environment system) ''
+          cd ${self}
+          python3 -m tool check solo5-host
+          touch "$out"
+        '';
+        # Three Raft servers on that shim, as three host processes with the harness as the
+        # network between them: tool/solo5/README.md, "A cluster". Timers run on the
+        # machine's clock, so this gate depends on the machine not being starved.
+        solo5-cluster-host = nixpkgs.legacyPackages.${system}.runCommand "solo5-cluster-host" (environment system) ''
+          cd ${self}
+          python3 -m tool check solo5-cluster-host
+          touch "$out"
+        '';
+        # The Raft target, as two checks so that each stays under ten minutes. TLC on the
+        # published raft.tla is not one of them: see targets/raft/README.md, section 10.
+        raft = nixpkgs.legacyPackages.${system}.runCommand "raft" (environment system) ''
+          cd ${self}
+          python3 -m tool check raft
+          touch "$out"
+        '';
+        raft-mutants = nixpkgs.legacyPackages.${system}.runCommand "raft-mutants" (environment system) ''
+          cd ${self}
+          python3 -m targets.raft.check mutants
           touch "$out"
         '';
         # One check per rung of WASM.md. Rung 1: the wasm step under the simulator.

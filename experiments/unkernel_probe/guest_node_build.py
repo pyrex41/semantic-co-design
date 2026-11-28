@@ -33,7 +33,6 @@ sys.path.insert(0, str(ROOT))
 from tool import check, sim  # noqa: E402
 from tool.compile import DEPTH, build  # noqa: E402
 from tool.examples.accepted_job import check as job  # noqa: E402
-from tool.examples.accepted_job.workload import Clients  # noqa: E402
 from tool.schema import Schema  # noqa: E402
 
 # ARMv8.0-A without extensions (the guest's emulated CPU), musl, static, no build id, no paths.
@@ -122,8 +121,7 @@ def main(argv):
                         f"-DNODE_C=\"{out / 'node.c'}\"", str(HERE / "guest_node_bench.c"), "-o", str(out / "bench")],
                        check=True, timeout=300)
 
-    inits = check.inits_of(schema, 1)
-    traces = job.seeded(native, inits, range(job.SEEDS))
+    traces = job.seeded(native, range(job.SEEDS))
     steps = sum(len(t["steps"]) for t in traces)
     vectors = [list(schema.encode_input(schema.encode_state(state), event))
                for state, event in check.step_pairs(traces)]
