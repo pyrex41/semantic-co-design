@@ -111,16 +111,19 @@ Preserve the exact 5 freestanding WASM exports (`memory`, `node_in`, `node_out`,
 4. **Surface DSL seam (`ast.py`):**
    - `pe.py` operates strictly on `CoreAST` (`Define`, `Clause`, `Call`, `Let`, `If`, `Prim`, `Lit`, `Var`). Today, `ast.py` parses Shen; later, a typed surface DSL (e.g., ML/Rust-like record/match syntax) can target `CoreAST` without touching the specializer, simulator, or conformance judge.
 
-### 3.4 Binding-Time Analysis & Direct `cogen` (`scd/core/bta.py`, `scd/core/cogen.py`)
+### 3.4 Modal Sequent Types (`(code A)`) & Direct `cogen` (`scd/core/stage.shen`, `scd/core/bta.py`, `scd/core/cogen.py`)
 
-This gives `scd` the full operational power of the **2nd and 3rd Futamura projections**—turning any small domain interpreter into a standalone compiler—without paying the self-application tax (language restriction, online blowup, and double-encoding fragility from 1985-style `mix(mix, mix)`):
+This gives `scd` the full operational power of the **2nd and 3rd Futamura projections**—turning any small domain interpreter into a standalone, tagless compiler—without paying the self-application tax (language restriction, online blowup, and double-encoding fragility from 1985-style `mix(mix, mix)`), while finally leveraging **Shen's programmable sequent-calculus type checker (`(tc +)`)**:
 
-1. **Offline BTA (`bta.py`):** Given an ordinary unstaged interpreter `interp(prog, input)` and a binding-time division (`prog: S`, `input: D`), statically annotate every `CoreAST` node as `S` (static—evaluated at compile time) or `D` (dynamic—emitted as IR), inserting explicit `lift` and `memo` points. This also powers the build-time specialization report.
-2. **Direct Generating Extension (`cogen.py`):** Following Holst, Birkedal & Welinder, and Thiemann, `cogen` performs a direct syntax-directed translation over the annotated `CoreAST`:
-   - `S` expressions stay ordinary compile-time code (loops, pattern matches, symbol lookups).
+1. **Modal Staging in Shen Sequent Calculus (`stage.shen`):** Following Davies & Pfenning (1996), Binding-Time Analysis *is* a modal type system (`A` = static / stage 0; `(code A)` = residual expression producing `A` at stage 1). Encoding the dual-context staging rules, `lift : A --> (code A)`, and stage-safe combinators as a Shen `datatype` lets `shen-jit` (`(tc +)`) verify stage separation, tagless specialization (no leftover runtime type tags), and static domain/capability preconditions before codegen ever runs.
+2. **Clean Division of Labor (Sequent Types + `ir.py`/`pe.py`):**
+   - **Shen sequent types (`(tc +)`)** enforce stage discipline, tagless well-typedness of generated code, and statically provable invariants.
+   - **`scd/core/pe.py` & `ir.py`** handle the two things sequent types do *not* give for free: **termination/widening** (`widen=k`, specialization-point memoization) and **sharing / `let`-insertion** (hash-consed CSE per scope, use-count slot binding, and `Split` joins).
+3. **Offline BTA + Direct Generating Extension (`bta.py`, `cogen.py`):** For ordinary unstaged Shen interpreters, `bta.py` infers `S`/`D` annotations (cross-checked by `stage.shen`), and `cogen.py` performs the direct syntax-directed translation (Holst, Birkedal & Welinder, Thiemann):
+   - `S` expressions stay ordinary compile-time code.
    - `D` expressions become `scd/core/ir.py` constructors (`["add", ...]`, `["if", ...]`, `["while", ...]`, `["emit", ...]`).
-   - Feeding an unstaged VM, query, decoder, or DSL interpreter into `scd cogen` **automatically emits** the standalone compiler (the exact equivalent of hand-staged `examples/vm/spec.shen`, but derived from ordinary Shen and Jones-optimal with zero leftover `mix` scaffolding).
-3. **Optional Literal Self-Application Control (`experiments/futamura/mix.shen`):** Because `bta.py` already emits two-level annotated syntax, a ~150-line offline `mix.shen` can optionally run literal `mix(mix, interp)` and `mix(mix, mix)` on small interpreters as an independent differential check against `cogen.py`—without ever coupling the production compiler to self-application limits.
+   - Feeding an unstaged VM, query, decoder, or DSL interpreter into `scd cogen` **automatically emits** a standalone, Jones-optimal compiler (the exact equivalent of hand-staged `examples/vm/spec.shen`).
+4. **Optional Literal Self-Application Control (`experiments/futamura/mix.shen`):** Because `bta.py` already emits two-level annotated syntax, a ~150-line offline `mix.shen` can optionally run literal `mix(mix, interp)` and `mix(mix, mix)` on small interpreters as an independent differential check against `cogen.py`—never as a production dependency.
 
 ### 3.5 Open Capability / Effect-Role Protocol (`scd/roles/protocol.py`)
 
@@ -193,15 +196,16 @@ In `tool/README.md`, section 5 notes: *"A failure found in a higher tier is a lo
   - A seeded `memset` regression on the decoder benchmark fails the live-bounds check.
 - **Verification Gate:** New flake check `scd-schema-v2` + all existing checks pass; decoder micro-benchmark drops from ~3.28 µs/row to <0.15 µs/row without hand-editing generated C.
 
-### Phase 1.5: Offline BTA & Direct `cogen` (`scd cogen`)
+### Phase 1.5: Modal Sequent Staging (`stage.shen`), Offline BTA & Direct `cogen` (`scd cogen`)
 - **Deliverables:**
-  - Implement `scd/core/bta.py` (monovariant + polyvariant binding-time analysis over `CoreAST` with `S`/`D`/`lift`/`memo` annotations).
-  - Implement `scd/core/cogen.py` (direct generating extension emitting standalone Shen/Python/WASM compilers targeting `scd/core/ir.py`).
-  - Prove `scd cogen` on `experiments/ordinary_vm/interpreter.shen`: automatically generate a standalone VM compiler whose output matches hand-staged `examples/vm/spec.shen` and `tool/pe.py`.
+  - Implement `scd/core/stage.shen`: Davies–Pfenning modal `(code A)` `datatype` rules verified by `shen-jit` under `(tc +)`.
+  - Implement `scd/core/bta.py` (binding-time analysis over `CoreAST` with `S`/`D`/`lift`/`memo` annotations) and `scd/core/cogen.py` (direct generating extension emitting standalone Shen/Python/WASM compilers targeting `scd/core/ir.py`, with automatic `let`-insertion/CSE).
+  - Prove `scd cogen` on `experiments/ordinary_vm/interpreter.shen`: automatically generate a standalone, tagless VM compiler whose output matches hand-staged `examples/vm/spec.shen` and `tool/pe.py`.
 - **Teeth (Must Fail):**
+  - A stage-error mutant (branching on `(code boolean)` in a static `if`, or leaking a dynamic variable into stage 0) is rejected by `shen-jit` `(tc +)` under `stage.shen`.
+  - A sharing/effect mutant (`square(effectful_read)`) must emit a single shared `let`-bound slot, not duplicate the dynamic expression.
   - Freeze `bta.py` and `cogen.py`, edit an opcode rule in `interpreter.shen`, re-run `scd cogen`, and verify the regenerated compiler produces the changed native behavior.
-  - A binding-time violation (static branch depending on a dynamic value without generalization) is rejected by `bta.py` with a source location.
-- **Verification Gate:** Differential check `cogen(interp)(prog) == pe(interp, prog) == shen_jit(interp, prog, input)` passes across VM, query, and pattern-matcher interpreters.
+- **Verification Gate:** Differential check `cogen(interp)(prog) == pe(interp, prog) == shen_jit(interp, prog, input)` passes across VM, query, and pattern-matcher interpreters, with `(tc +)` green on all staged modules.
 
 ### Phase 2: Open Capability Protocol Refactor
 - **Deliverables:**
