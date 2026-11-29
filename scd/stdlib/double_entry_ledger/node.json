@@ -1,0 +1,70 @@
+{
+  "name": "double_entry_ledger",
+  "spec": "spec.shen",
+  "step": "ledger.step",
+  "init": "ledger.init",
+  "symbols": [
+    "loading", "ready",
+    "free", "open",
+    "buy", "sell",
+    "usd", "btc",
+    "ok", "rejected", "not_ready", "not_opened", "already_opened",
+    "insufficient", "full", "duplicate", "unknown_order", "bad_fill"
+  ],
+  "state": [
+    "sym",
+    "bool",
+    ["num", "num"],
+    ["num", "num"],
+    ["num", "num"],
+    {"capacity": 2, "of": ["sym", "num", "sym", "num", "num"]},
+    "num"
+  ],
+  "events": {
+    "restart": {"role": "restart"},
+    "loaded": {
+      "role": "disk-read-result",
+      "fields": [
+        "num", "num", "num",
+        "bool",
+        "num", "num",
+        "num", "num",
+        "num", "num",
+        "sym", "num", "sym", "num", "num",
+        "sym", "num", "sym", "num", "num"
+      ]
+    },
+    "written": {"role": "disk-ack", "fields": ["num"]},
+    "opening": {"role": "request", "fields": ["num", "num", "num"]},
+    "admit": {"role": "request", "fields": ["num", "num", "sym", "num", "num"]},
+    "fill": {"role": "request", "fields": ["num", "num", "num", "num"]},
+    "cancel": {"role": "request", "fields": ["num", "num"]},
+    "adjust": {"role": "request", "fields": ["num", "sym", "num"]}
+  },
+  "effects": {
+    "read": {"role": "disk-read", "fields": ["num", "num"]},
+    "write": {
+      "role": "disk-write",
+      "fields": [
+        "num", "num",
+        "bool",
+        "num", "num",
+        "num", "num",
+        "num", "num",
+        "sym", "num", "sym", "num", "num",
+        "sym", "num", "sym", "num", "num"
+      ]
+    },
+    "reply": {"role": "output", "fields": ["num", "sym", "num"]}
+  },
+  "max_effects": 2,
+  "invariants": {
+    "file": "invariants.shen",
+    "state": [
+      "inv.ledger-balanced",
+      "inv.reservations-match",
+      "inv.no-negative-available"
+    ],
+    "trace": []
+  }
+}
