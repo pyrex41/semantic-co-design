@@ -1,0 +1,57 @@
+{
+  "name": "lease_ownership",
+  "spec": "spec.shen",
+  "step": "lease.step",
+  "init": "lease.init",
+  "symbols": [
+    "loading", "ready",
+    "free", "active", "standby",
+    "ok", "not_ready", "bad_request", "full", "duplicate",
+    "unknown", "too_early", "active_here"
+  ],
+  "state": [
+    "sym",
+    {"capacity": 2, "of": ["sym", "num", "num", "num", "num", "num", "num"]},
+    "num",
+    ["num", "num"],
+    "num"
+  ],
+  "events": {
+    "restart": {"role": "restart"},
+    "loaded": {
+      "role": "disk-read-result",
+      "fields": [
+        "num", "num", "num", "num",
+        "sym", "num", "num", "num", "num", "num", "num",
+        "sym", "num", "num", "num", "num", "num", "num"
+      ]
+    },
+    "written": {"role": "disk-ack", "fields": ["num"]},
+    "allocate": {"role": "request", "fields": ["num", "num", "num", "num", "num", "num"]},
+    "replicate": {"role": "request", "fields": ["num", "num", "num", "num", "num", "num"]},
+    "takeover": {"role": "request", "fields": ["num", "num", "num", "num", "num"]},
+    "advance": {"role": "request", "fields": ["num", "num"]},
+    "lookup": {"role": "request", "fields": ["num", "num"]}
+  },
+  "effects": {
+    "read": {"role": "disk-read", "fields": ["num", "num"]},
+    "write": {
+      "role": "disk-write",
+      "fields": [
+        "num", "num", "num",
+        "sym", "num", "num", "num", "num", "num", "num",
+        "sym", "num", "num", "num", "num", "num", "num"
+      ]
+    },
+    "reply": {"role": "output", "fields": ["num", "sym", "num"]}
+  },
+  "max_effects": 2,
+  "invariants": {
+    "file": "invariants.shen",
+    "state": [
+      "inv.single-live-owner",
+      "inv.recovered-deadline-covers"
+    ],
+    "trace": []
+  }
+}
