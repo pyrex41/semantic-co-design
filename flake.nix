@@ -37,14 +37,28 @@
         environment = environment system;
       };
     in {
-      packages = eachSystem (system: let p = packed system; in {
+      packages = eachSystem (system: let
+        pkgs = nixpkgs.legacyPackages.${system};
+        env = environment system;
+        hegel = pkgs.python3Packages.callPackage ./nix/hegel.nix { };
+        python = pkgs.python3.withPackages (p: [ p.wasmtime hegel ]);
+        p = packed system;
+      in {
+        scd = pkgs.writeShellScriptBin "scd" ''
+          export PATH="${pkgs.lib.makeBinPath env.nativeBuildInputs}''${PATH:+:$PATH}"
+          export PYTHONPATH="${self}''${PYTHONPATH:+:$PYTHONPATH}"
+          export SHEN_JIT="${env.SHEN_JIT}"
+          export WASM_CLANG="${env.WASM_CLANG}"
+          export PYTHONDONTWRITEBYTECODE=1
+          exec ${python}/bin/python3 -m scd "$@"
+        '';
         node-runtime = p.runtime;
         node-conform = p.conform;
         accepted_job = p.node { example = "accepted_job"; };
         accepted_job-reply-before-ack = p.node { example = "accepted_job"; mutant = "reply-before-ack"; };
         heartbeat = p.node { example = "heartbeat"; nodes = 2; };
-        unkernel = nixpkgs.legacyPackages.${system}.callPackage ./nix/unkernel.nix { };
-      } // import ./tool/solo5/nix { pkgs = nixpkgs.legacyPackages.${system}; });
+        unkernel = pkgs.callPackage ./nix/unkernel.nix { };
+      } // import ./tool/solo5/nix { inherit pkgs; });
       nixosModules.default = ./nix/module.nix;
       devShells = eachSystem (system: {
         # Everything a check below is run with: the tool's environment, and Node with the pinned unkernel.
@@ -198,6 +212,21 @@
         native-replay = nixpkgs.legacyPackages.${system}.runCommand "native-replay" (environment system) ''
           python3 ${self}/logic/check.py
           python3 ${self}/native/check_accepted_job.py
+          touch "$out"
+        '';
+        scd-unified = nixpkgs.legacyPackages.${system}.runCommand "scd-unified"
+          (environment system // { __darwinAllowLocalNetworking = true; }) ''
+          cd ${self}
+          export HOME=$TMPDIR
+          python3 -m scd check \
+            test_scaffold \
+            test_schema_abi_v2 \
+            test_ir_report \
+            test_modal_cogen \
+            test_capabilities \
+            test_static_lib \
+            test_export_trace \
+            test_cli_e2e
           touch "$out"
         '';
       } // nixpkgs.lib.optionalAttrs (nixpkgs.lib.hasSuffix "-linux" system)

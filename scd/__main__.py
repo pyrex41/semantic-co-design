@@ -1,10 +1,10 @@
 """Unified CLI for Semantic Co-Design (`scd`).
 
 Usage:
-  python3 -m scd check <target...>
+  python3 -m scd check <all | target...>
   python3 -m scd build <name-or-manifest> [--target native|wasm|static-lib] [-o <dir>]
   python3 -m scd run <host.json | packed-dir ...>
-  python3 -m scd judge [args...]
+  python3 -m scd judge <node.json> <node-dirs...> [--source FILE] [--wasm FILE] [--received N=FILE] [--export-trace FILE]
   python3 -m scd replay <manifest> <trace.json> [--target native|wasm]
   python3 -m scd cogen <interp.shen> <entry> <division> [--emit-py FILE] [--emit-shen FILE] [--compile-static JSON -o BIN]
 """
@@ -16,7 +16,6 @@ import importlib
 import json
 import os
 from pathlib import Path
-import runpy
 import subprocess
 import sys
 import tempfile
@@ -70,23 +69,30 @@ def discover_scd_tests() -> list[str]:
 
 
 def _run_scd_test_module(stem: str) -> int:
+    print(f"=== scd.tests.{stem} ===", flush=True)
     mod = importlib.import_module(f"scd.tests.{stem}")
     runner = getattr(mod, "main", None)
     if callable(runner):
         result = runner()
         return 0 if result is None else int(result)
+    import unittest
+
+    suite = unittest.defaultTestLoader.loadTestsFromModule(mod)
+    if suite.countTestCases() > 0:
+        result = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if result.wasSuccessful() else 1
     return 0
 
 
 def cmd_check(argv: list[str]) -> int:
     if not argv:
-        print("usage: python3 -m scd check <target...>", file=sys.stderr)
+        print("usage: python3 -m scd check <all | target...>", file=sys.stderr)
         return 2
     from tool.__main__ import main as tool_main
 
     available_tests = set(discover_scd_tests())
     for name in argv:
-        if name in ("tests", "scd"):
+        if name in ("all", "tests", "scd"):
             for stem in discover_scd_tests():
                 rc = _run_scd_test_module(stem)
                 if rc != 0:
@@ -218,20 +224,80 @@ def cmd_run(argv: list[str]) -> int:
 
 
 def cmd_judge(argv: list[str]) -> int:
-    saved_argv = sys.argv
+    parser = argparse.ArgumentParser(prog="scd judge")
+    parser.add_argument("--source", default=None, help="judge against this Shen source, not the manifest's")
+    parser.add_argument("--wasm", default=None, help="every boot record must name this module")
+    parser.add_argument(
+        "--received",
+        action="append",
+        default=[],
+        metavar="N=FILE",
+        help="outputs received by client of node N (JSON list or object with 'got')",
+    )
+    parser.add_argument(
+        "--export-trace",
+        dest="export_trace",
+        default=None,
+        metavar="FILE",
+        help="export WAL logs to a replayable sim-trace/2 JSON file (even when conformance fails)",
+    )
+    parser.add_argument("manifest", help="manifest path or example/target name")
+    parser.add_argument("data", nargs="+", help="node data directories")
+    args = parser.parse_args(argv)
+
     try:
-        sys.argv = ["scd judge", *argv]
-        runpy.run_module("tool.host.conform", run_name="__main__")
-        return 0
-    except SystemExit as exc:
-        if exc.code is None:
-            return 0
-        if isinstance(exc.code, int):
-            return exc.code
-        print(exc.code, file=sys.stderr)
-        return 1
-    finally:
-        sys.argv = saved_argv
+        manifest = resolve_manifest(args.manifest)
+    except FileNotFoundError as exc:
+        print(f"scd judge: {exc}", file=sys.stderr)
+        return 2
+
+    from tool.check import CheckFailure
+    from tool.host.conform import conform
+    from tool.schema import Schema
+
+    schema = Schema(manifest)
+    received = {}
+    for item in args.received:
+        node_str, sep, file_path = item.partition("=")
+        if not sep:
+            print(f"scd judge: invalid --received argument {item!r} (expected N=FILE)", file=sys.stderr)
+            return 2
+        outputs = json.loads(Path(file_path).read_text(encoding="utf-8"))
+        received[int(node_str)] = outputs["got"] if isinstance(outputs, dict) else outputs
+
+    rc = 0
+    try:
+        facts = conform(
+            schema,
+            args.data,
+            source_file=args.source,
+            module=args.wasm,
+            received=received,
+        )
+    except CheckFailure as failure:
+        print(str(failure), file=sys.stderr)
+        rc = 1
+    else:
+        facts.pop("trace", None)
+        print(json.dumps(facts))
+        rc = 1 if facts.get("violations") else 0
+
+    if args.export_trace is not None:
+        from scd.verify.export_trace import export_logs_to_trace
+
+        try:
+            export_logs_to_trace(
+                schema,
+                args.data,
+                source=args.source,
+                out_path=args.export_trace,
+            )
+        except Exception as exc:
+            print(f"scd judge: failed to export trace to {args.export_trace}: {exc}", file=sys.stderr)
+            if rc == 0:
+                rc = 1
+
+    return rc
 
 
 class _TraceWorkload:
