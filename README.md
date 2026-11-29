@@ -28,7 +28,8 @@ Every row is a command that was run on this branch and passed. Times are wall-cl
 | `python3 -m tool check solo5-cluster` | The same, and the same runs on real Solo5: eight unikernels, three `solo5-spt` tenders on three tap interfaces with no bridge, in the Linux container. Same verdicts. `solo5-hvt` is tried once and is blocked: no `/dev/kvm`. | 772 s |
 | `python3 -m experiments.branching_vm.check` | The partial evaluator in `tool/pe.py` still specializes an ordinary Shen stack-machine interpreter with jumps to four residual programs with the same block counts and answers. [README](experiments/branching_vm/README.md) | 3 s |
 | `nix shell --inputs-from . 'nixpkgs#tlaplus' -c python3 -m targets.raft.tla.check` | TLC on the published `raft.tla` at one small bound (4,054,030 distinct states): none of the five Figure 3 properties is violated. Four of them can fail at that bound and each rejects an edit of the file there; Leader Completeness cannot fail there and rejects an edit at a larger bound. The Figure 8 edit is not rejected within the bound. Not part of `nix flake check`. | 372 s |
-| `nix flake check` | Nine gates: `sim-tool` (the first four rows), `workflow`, `raft`, `raft-mutants`, `solo5-host`, `solo5-cluster-host`, and three that predate the tool: `staged-examples` (which runs the branching VM check), `native-replay`, `generated-applications`. | 121, 338, 346, 284, 92, 29, 12 and 76 s, built as `nix build .#checks.aarch64-darwin.<name>` in two batches; `solo5-cluster-host` 245 s, built alone. All nine together, twice on `0b38a87`: once all passed in 13 min 41 s (`solo5-cluster-host` 346 s). Once `solo5-host` failed after 2 minutes: its driver mutant that spins instead of waiting (`timer~wrapping-deadline`) is rejected by the processor time it uses, and that run was accepted. The likely reason, not measured, is that beside eight other gates it was given too little processor time to cross the limit. Whether this happens without the ninth gate was not tried |
+| `nix flake check` | Ten gates: `sim-tool` (the first four rows), `workflow`, `raft`, `raft-mutants`, `solo5-host`, `solo5-cluster-host`, `scd-unified` (the unified `scd` framework: Schema v2 / WASM ABI, IR live-scratch bounds & receipts, modal staging / cogen, capability protocol, static library target, `--export-trace` conformance, and CLI e2e), and three that predate the tool: `staged-examples` (which runs the branching VM check), `native-replay`, `generated-applications`. | 121, 338, 346, 284, 92, 29, 12 and 76 s, built as `nix build .#checks.aarch64-darwin.<name>` in two batches; `solo5-cluster-host` 245 s, built alone. All nine together, twice on `0b38a87`: once all passed in 13 min 41 s (`solo5-cluster-host` 346 s). Once `solo5-host` failed after 2 minutes: its driver mutant that spins instead of waiting (`timer~wrapping-deadline`) is rejected by the processor time it uses, and that run was accepted. The likely reason, not measured, is that beside eight other gates it was given too little processor time to cross the limit. Whether this happens without the ninth gate was not tried |
+| `python3 -m scd check all` | Runs every test in `scd/tests/`: the `scd-unified` suite plus the three full multi-rung WASM stdlib verifications (`double_entry_ledger`, `lease_ownership`, `quorum_approval`) — each compiling to 0-import freestanding WASM, refining 60 seeded runs against `shen-jit`, falsifying & shrinking killer mutants with Hegel, and verifying `kill -9` loopback WAL hosts with `conform.py`. | |
 
 On this machine `nix flake check` had nothing to fetch or compile beyond the eight checks themselves: every input was already in the store or the binary cache. The gates were built one name at a time so that no single command ran for ten minutes.
 
@@ -66,6 +67,9 @@ The [patterns catalog](experiments/patterns/README.md) follows the same question
 git clone https://github.com/pyrex41/semantic-co-design.git
 cd semantic-co-design
 nix develop
+python3 -m scd check test_cli_e2e                  # unified scd CLI & framework
+python3 -m scd.tests.test_lease_ownership          # 0-import WASM + Hegel + kill -9 WAL check
+python3 -m scd.tests.test_quorum_approval          # 0-import WASM + Hegel + kill -9 WAL check
 python3 -m tool check accepted_job                 # the first application, about a minute
 python3 -m tool compile accepted_job /tmp/out      # IR, C, shared library, executable
 python3 -m tool compile raft /tmp/raft
@@ -93,6 +97,7 @@ The [compiled benchmark](benchmarks/README.md) times these four generated progra
 
 ## Project documents
 
+- [Unification plan](UNIFICATION_PLAN.md): architecture of the unified `scd` framework, CLI, Schema v2 / WASM ABI, modal staging, capability protocol, and verified stdlib modules (`accepted_job`, `outbox`, `double_entry_ledger`, `lease_ownership`, `quorum_approval`).
 - [Goal and evidence](GOAL.md): the goal, what is established, and what remains open.
 - [tool/README.md](tool/README.md): the specification convention, the compiler, the simulator, the checkers and their limits.
 - [Research plan](RESEARCH.md) and [experiments](EXPERIMENTS.md): the earlier cycle on retry witnesses, Fenrir and Capcov controls and the learning pilot.
