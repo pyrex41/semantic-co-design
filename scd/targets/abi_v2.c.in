@@ -1,0 +1,450 @@
+/* Linear-Memory Binary ABI v2 for a compiled node (freestanding wasm32 + native C11).
+ *
+ * Wire format in `wasm_in` and `wasm_out` (little-endian, 8-byte aligned):
+ *   [fixed_words: int64_t[N] | byte_arena_len: uint64_t | byte_arena: uint8_t[byte_arena_len]]
+ *
+ * Fixed-word slice handles for `{"bytes": M}` and `{"str": M}` pack
+ *   handle = ((uint64_t)offset << 32) | (uint64_t)length
+ * into a non-negative int64_t (< 2^61). Every byte-slice read/write/compare is
+ * bounds-checked against the active arena and traps cleanly on violation.
+ *
+ * Failure codes (returned negated or via node_failure() after wasm trap):
+ *   1: specification trap / integer overflow
+ *   2: out-of-bounds fixed word read/write
+ *   3: output word or arena capacity exceeded
+ *   4: input integer outside exact Shen range [-2^61, 2^61 - 1]
+ *   5: out-of-bounds byte slice read/write/compare
+ *   6: map/set capacity overflow or invalid hash-table header
+ */
+#ifndef __wasm__
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <stddef.h>
+#include <stdint.h>
+
+enum {
+    LIMIT = 65536,
+    ARENA_LIMIT = 262144,
+    WASM_BUF_BYTES = LIMIT * 8 + 8 + ARENA_LIMIT,
+    SLOTS = /* SLOTS */,
+    INIT_SLOTS = /* INIT SLOTS */
+};
+
+#define NUM_MAX INT64_C(2305843009213693951)
+#define NUM_MIN (-NUM_MAX - 1)
+
+static const int64_t *input;
+static int64_t *output;
+static int64_t emitted, capacity;
+
+static const uint8_t *in_arena;
+static uint32_t in_arena_len;
+static uint8_t out_arena_buf[ARENA_LIMIT];
+static uint32_t out_arena_len;
+
+#ifdef __wasm__
+/* Freestanding WebAssembly: zero imports, no libc. A failure records its non-zero
+   code and executes `unreachable`; the embedder reads node_failure() and discards
+   the instance. */
+static int32_t failed;
+#define FAIL(code) (failed = (code), __builtin_trap())
+
+/* Provide freestanding memcpy/memset so Clang never emits host imports. */
+void *memcpy(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    for (size_t i = 0; i < n; ++i) d[i] = s[i];
+    return dst;
+}
+
+void *memset(void *dst, int c, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    uint8_t v = (uint8_t)c;
+    for (size_t i = 0; i < n; ++i) d[i] = v;
+    return dst;
+}
+#else
+#include <setjmp.h>
+static sigjmp_buf failure;
+#define FAIL(code) siglongjmp(failure, (code))
+#endif
+
+#define TRAP() FAIL(1)
+
+static int64_t read_at(const int64_t *values, int64_t length, int64_t index) {
+    if (index < 0 || index >= length) FAIL(2);
+    return values[index];
+}
+
+static void write_at(int64_t *values, int64_t index, int64_t value) {
+    if (index < 0 || index >= LIMIT) FAIL(2);
+    values[index] = value;
+}
+
+static void emit(int64_t value) {
+    if (emitted >= capacity) FAIL(3);
+    output[emitted++] = value;
+}
+
+/* ---- Exact Shen arithmetic ---- */
+
+static int64_t exact(int64_t value) {
+    if (value < NUM_MIN || value > NUM_MAX) TRAP();
+    return value;
+}
+
+static int64_t op_add(int64_t a, int64_t b) {
+    int64_t r;
+    if (__builtin_add_overflow(a, b, &r)) TRAP();
+    return exact(r);
+}
+
+static int64_t op_sub(int64_t a, int64_t b) {
+    int64_t r;
+    if (__builtin_sub_overflow(a, b, &r)) TRAP();
+    return exact(r);
+}
+
+static int64_t op_mul(int64_t a, int64_t b) {
+#ifdef __wasm__
+    uint64_t x = a < 0 ? (uint64_t)(-(a + 1)) + 1u : (uint64_t)a;
+    uint64_t y = b < 0 ? (uint64_t)(-(b + 1)) + 1u : (uint64_t)b;
+    uint64_t lim = (a < 0) != (b < 0) ? (uint64_t)NUM_MAX + 1u : (uint64_t)NUM_MAX;
+    if (y && x > lim / y) TRAP();
+    return a * b;
+#else
+    int64_t r;
+    if (__builtin_mul_overflow(a, b, &r)) TRAP();
+    return exact(r);
+#endif
+}
+
+static int64_t op_mod(int64_t a, int64_t b) {
+    if (b > a) return a;
+    if (b <= 0) TRAP();
+    if (a > NUM_MAX / 2)
+        for (int64_t m = b; m <= a; m *= 2)
+            if (m > NUM_MAX / 2) TRAP();
+    return a % b;
+}
+
+static int64_t op_div(int64_t a, int64_t b) {
+    if (b > a) {
+        if (b == 0) TRAP();
+        return 0;
+    }
+    (void)op_mod(a, b);
+    return a / b;
+}
+
+/* ---- Bounds-checked byte-slice helpers ---- */
+
+static inline uint32_t slice_offset(int64_t handle) {
+    return (uint32_t)((uint64_t)handle >> 32);
+}
+
+static inline uint32_t slice_len(int64_t handle) {
+    return (uint32_t)((uint64_t)handle & UINT64_C(0xFFFFFFFF));
+}
+
+static inline int64_t slice_pack(uint32_t off, uint32_t len) {
+    if (off >= (UINT32_C(1) << 29)) FAIL(5);
+    return (int64_t)(((uint64_t)off << 32) | (uint64_t)len);
+}
+
+static void bytes_check_bounds(int64_t handle, uint32_t arena_len) {
+    if (handle < 0) FAIL(5);
+    uint32_t off = slice_offset(handle);
+    uint32_t len = slice_len(handle);
+    if (off > arena_len || len > arena_len - off) FAIL(5);
+}
+
+/* Read a byte slice from `in_arena` into `dst` (at most `dst_cap` bytes).
+   Traps with FAIL(5) if `handle` is out of `in_arena` bounds or exceeds `dst_cap`. */
+static uint32_t bytes_read(int64_t handle, uint8_t *dst, uint32_t dst_cap) {
+    bytes_check_bounds(handle, in_arena_len);
+    uint32_t off = slice_offset(handle);
+    uint32_t len = slice_len(handle);
+    if (len > dst_cap) FAIL(5);
+    for (uint32_t i = 0; i < len; ++i) dst[i] = in_arena[off + i];
+    return len;
+}
+
+/* Read a single byte at `idx` from a slice in `in_arena`. Traps with FAIL(5) on OOB. */
+static uint8_t bytes_read_at(int64_t handle, uint32_t idx) {
+    bytes_check_bounds(handle, in_arena_len);
+    uint32_t off = slice_offset(handle);
+    uint32_t len = slice_len(handle);
+    if (idx >= len) FAIL(5);
+    return in_arena[off + idx];
+}
+
+/* Append `len` bytes from `src` into `out_arena_buf`, returning a packed slice handle.
+   Traps with FAIL(5) if `len > max_len` or if `out_arena_buf` would overflow. */
+static int64_t bytes_write(const uint8_t *src, uint32_t len, uint32_t max_len) {
+    if (len > max_len) FAIL(5);
+    if (len > ARENA_LIMIT - out_arena_len) FAIL(5);
+    uint32_t off = out_arena_len;
+    for (uint32_t i = 0; i < len; ++i) out_arena_buf[off + i] = src[i];
+    out_arena_len += len;
+    return slice_pack(off, len);
+}
+
+/* Copy a validated slice from `in_arena` directly into `out_arena_buf`. */
+static int64_t bytes_copy_in(int64_t handle, uint32_t max_len) {
+    bytes_check_bounds(handle, in_arena_len);
+    uint32_t off = slice_offset(handle);
+    uint32_t len = slice_len(handle);
+    return bytes_write(in_arena + off, len, max_len);
+}
+
+/* Compare two byte slices in `in_arena` for exact equality (1 = equal, 0 = not equal).
+   Traps with FAIL(5) if either handle is out of bounds. */
+static int64_t bytes_eq(int64_t a, int64_t b) {
+    bytes_check_bounds(a, in_arena_len);
+    bytes_check_bounds(b, in_arena_len);
+    uint32_t len_a = slice_len(a);
+    uint32_t len_b = slice_len(b);
+    if (len_a != len_b) return 0;
+    uint32_t off_a = slice_offset(a);
+    uint32_t off_b = slice_offset(b);
+    for (uint32_t i = 0; i < len_a; ++i) {
+        if (in_arena[off_a + i] != in_arena[off_b + i]) return 0;
+    }
+    return 1;
+}
+
+/* Compare a byte slice in `out_arena_buf` against one in `in_arena`. */
+static int64_t bytes_eq_out(int64_t out_handle, int64_t in_handle) {
+    bytes_check_bounds(out_handle, out_arena_len);
+    bytes_check_bounds(in_handle, in_arena_len);
+    uint32_t len_a = slice_len(out_handle);
+    uint32_t len_b = slice_len(in_handle);
+    if (len_a != len_b) return 0;
+    uint32_t off_a = slice_offset(out_handle);
+    uint32_t off_b = slice_offset(in_handle);
+    for (uint32_t i = 0; i < len_a; ++i) {
+        if (out_arena_buf[off_a + i] != in_arena[off_b + i]) return 0;
+    }
+    return 1;
+}
+
+/* ---- Static-capacity open-addressed hash table helpers ---- */
+
+enum { MAP_EMPTY = 0, MAP_OCCUPIED = 1, MAP_TOMBSTONE = 2 };
+
+typedef struct {
+    int64_t *data;
+    uint32_t capacity;
+    uint32_t slots;
+    uint32_t key_w;
+    uint32_t val_w;
+} scd_map_t;
+
+static inline uint32_t map_stride(uint32_t key_w, uint32_t val_w) {
+    return 1u + key_w + val_w;
+}
+
+static inline uint32_t map_words(uint32_t slots, uint32_t key_w, uint32_t val_w) {
+    return 1u + slots * map_stride(key_w, val_w);
+}
+
+/* 64-bit FNV-1a + splitmix64 finalizer (bit-exact match with scd/core/schema.py). */
+static uint64_t map_hash(const int64_t *key, uint32_t key_w) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (uint32_t i = 0; i < key_w; ++i) {
+        h ^= (uint64_t)key[i];
+        h *= UINT64_C(1099511628211);
+    }
+    h ^= h >> 30;
+    h *= UINT64_C(0xbf58476d1ce4e5b9);
+    h ^= h >> 27;
+    h *= UINT64_C(0x94d049bb133111eb);
+    h ^= h >> 31;
+    return h;
+}
+
+static int32_t map_key_eq(const int64_t *a, const int64_t *b, uint32_t key_w) {
+    for (uint32_t i = 0; i < key_w; ++i) {
+        if (a[i] != b[i]) return 0;
+    }
+    return 1;
+}
+
+static void map_init(scd_map_t *m, int64_t *buf, uint32_t cap, uint32_t slots,
+                     uint32_t key_w, uint32_t val_w) {
+    if (cap == 0 || slots < 2 || (slots & (slots - 1u)) != 0 || slots <= cap) FAIL(6);
+    m->data = buf;
+    m->capacity = cap;
+    m->slots = slots;
+    m->key_w = key_w;
+    m->val_w = val_w;
+    uint32_t total = map_words(slots, key_w, val_w);
+    for (uint32_t i = 0; i < total; ++i) buf[i] = 0;
+}
+
+static void map_attach(scd_map_t *m, int64_t *buf, uint32_t cap, uint32_t slots,
+                       uint32_t key_w, uint32_t val_w) {
+    if (cap == 0 || slots < 2 || (slots & (slots - 1u)) != 0 || slots <= cap) FAIL(6);
+    if (buf[0] < 0 || buf[0] > (int64_t)cap) FAIL(6);
+    m->data = buf;
+    m->capacity = cap;
+    m->slots = slots;
+    m->key_w = key_w;
+    m->val_w = val_w;
+}
+
+/* Lookup `key`. Returns 1 and copies value into `val_out` (if non-NULL) on hit, 0 on miss. */
+static int32_t map_get(const scd_map_t *m, const int64_t *key, int64_t *val_out) {
+    uint32_t mask = m->slots - 1u;
+    uint32_t stride = map_stride(m->key_w, m->val_w);
+    uint32_t idx = (uint32_t)(map_hash(key, m->key_w) & (uint64_t)mask);
+    for (uint32_t probe = 0; probe < m->slots; ++probe) {
+        int64_t *slot = m->data + 1u + idx * stride;
+        int64_t st = slot[0];
+        if (st == MAP_EMPTY) return 0;
+        if (st == MAP_OCCUPIED && map_key_eq(slot + 1u, key, m->key_w)) {
+            if (val_out != NULL) {
+                for (uint32_t j = 0; j < m->val_w; ++j) val_out[j] = slot[1u + m->key_w + j];
+            }
+            return 1;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    return 0;
+}
+
+/* Insert or update `key -> val`.
+   Returns 1 if inserted new key, 0 if updated existing key.
+   Traps with FAIL(6) if inserting a new key would exceed `m->capacity`. */
+static int32_t map_put(scd_map_t *m, const int64_t *key, const int64_t *val) {
+    uint32_t mask = m->slots - 1u;
+    uint32_t stride = map_stride(m->key_w, m->val_w);
+    uint32_t idx = (uint32_t)(map_hash(key, m->key_w) & (uint64_t)mask);
+    uint32_t first_tomb = UINT32_MAX;
+    uint32_t target = UINT32_MAX;
+    for (uint32_t probe = 0; probe < m->slots; ++probe) {
+        int64_t *slot = m->data + 1u + idx * stride;
+        int64_t st = slot[0];
+        if (st == MAP_OCCUPIED && map_key_eq(slot + 1u, key, m->key_w)) {
+            for (uint32_t j = 0; j < m->val_w; ++j) slot[1u + m->key_w + j] = val[j];
+            return 0;
+        }
+        if (st == MAP_TOMBSTONE && first_tomb == UINT32_MAX) {
+            first_tomb = idx;
+        }
+        if (st == MAP_EMPTY) {
+            target = (first_tomb != UINT32_MAX) ? first_tomb : idx;
+            break;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    if (target == UINT32_MAX) target = first_tomb;
+    if (m->data[0] >= (int64_t)m->capacity || target == UINT32_MAX) FAIL(6);
+    int64_t *slot = m->data + 1u + target * stride;
+    slot[0] = MAP_OCCUPIED;
+    for (uint32_t j = 0; j < m->key_w; ++j) slot[1u + j] = key[j];
+    for (uint32_t j = 0; j < m->val_w; ++j) slot[1u + m->key_w + j] = val[j];
+    m->data[0] += 1;
+    return 1;
+}
+
+/* Delete `key`. Returns 1 if removed, 0 if not present. */
+static int32_t map_del(scd_map_t *m, const int64_t *key) {
+    uint32_t mask = m->slots - 1u;
+    uint32_t stride = map_stride(m->key_w, m->val_w);
+    uint32_t idx = (uint32_t)(map_hash(key, m->key_w) & (uint64_t)mask);
+    for (uint32_t probe = 0; probe < m->slots; ++probe) {
+        int64_t *slot = m->data + 1u + idx * stride;
+        int64_t st = slot[0];
+        if (st == MAP_EMPTY) return 0;
+        if (st == MAP_OCCUPIED && map_key_eq(slot + 1u, key, m->key_w)) {
+            slot[0] = MAP_TOMBSTONE;
+            m->data[0] -= 1;
+            return 1;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    return 0;
+}
+
+/* BANKS */
+
+static void evaluate(int64_t count) {
+    int64_t slots[SLOTS] = {0};
+    (void)slots; (void)read_at; (void)write_at; (void)emit;
+    (void)op_add; (void)op_sub; (void)op_mul; (void)op_mod; (void)op_div;
+    (void)bytes_read; (void)bytes_read_at; (void)bytes_write; (void)bytes_copy_in;
+    (void)bytes_eq; (void)bytes_eq_out;
+    (void)map_init; (void)map_attach; (void)map_get; (void)map_put; (void)map_del;
+/* PROGRAM */
+}
+
+static void evaluate_init(int64_t count) {
+    int64_t slots[INIT_SLOTS] = {0};
+    (void)slots; (void)count;
+/* INIT PROGRAM */
+}
+
+static int64_t run_v2(void (*program)(int64_t), const int64_t *in_words, int64_t count,
+                      const uint8_t *arena_in, uint32_t arena_in_len,
+                      int64_t *out_words, int64_t word_limit) {
+    for (int64_t i = 0; i < count; ++i)
+        if (in_words[i] < NUM_MIN || in_words[i] > NUM_MAX) return -4;
+    input = in_words;
+    output = out_words;
+    emitted = 0;
+    capacity = word_limit;
+    in_arena = arena_in;
+    in_arena_len = arena_in_len;
+    out_arena_len = 0;
+#ifdef __wasm__
+    failed = 0;
+#else
+    int code = sigsetjmp(failure, 0);
+    if (code) return -code;
+#endif
+    program(count);
+    return emitted;
+}
+
+#ifdef __wasm__
+_Alignas(8) static uint8_t wasm_in[WASM_BUF_BYTES];
+_Alignas(8) static uint8_t wasm_out[WASM_BUF_BYTES];
+
+__attribute__((export_name("node_abi_version"))) int32_t node_abi_version(void) { return 2; }
+__attribute__((export_name("node_in"))) uint8_t *node_in(void) { return wasm_in; }
+__attribute__((export_name("node_out"))) uint8_t *node_out(void) { return wasm_out; }
+__attribute__((export_name("node_failure"))) int32_t node_failure(void) { return failed; }
+
+static int64_t finalize_wasm_out(int64_t written) {
+    if (written < 0) return written;
+    uint64_t word_bytes = (uint64_t)written * 8u;
+    if (word_bytes + 8u + (uint64_t)out_arena_len > (uint64_t)WASM_BUF_BYTES) FAIL(3);
+    uint64_t alen = (uint64_t)out_arena_len;
+    uint8_t *tail = wasm_out + word_bytes;
+    for (uint32_t i = 0; i < 8; ++i) tail[i] = (uint8_t)((alen >> (8u * i)) & 0xFFu);
+    for (uint32_t i = 0; i < out_arena_len; ++i) tail[8u + i] = out_arena_buf[i];
+    return written;
+}
+
+__attribute__((export_name("node_call"))) int64_t node_call(int64_t count) {
+    if (count < 0 || count > LIMIT) return -2;
+    uint64_t word_bytes = (uint64_t)count * 8u;
+    if (word_bytes + 8u > (uint64_t)WASM_BUF_BYTES) return -2;
+    const uint8_t *tail = wasm_in + word_bytes;
+    uint64_t alen = 0;
+    for (uint32_t i = 0; i < 8; ++i) alen |= ((uint64_t)tail[i]) << (8u * i);
+    if (alen > (uint64_t)ARENA_LIMIT || word_bytes + 8u + alen > (uint64_t)WASM_BUF_BYTES)
+        return -5;
+    int64_t written = run_v2(evaluate, (const int64_t *)wasm_in, count,
+                             tail + 8u, (uint32_t)alen, (int64_t *)wasm_out, LIMIT);
+    return finalize_wasm_out(written);
+}
+
+__attribute__((export_name("node_boot"))) int64_t node_boot(int64_t node, int64_t nodes) {
+    int64_t in[2] = {node, nodes};
+    int64_t written = run_v2(evaluate_init, in, 2, NULL, 0, (int64_t *)wasm_out, LIMIT);
+    return finalize_wasm_out(written);
+}
+#endif
