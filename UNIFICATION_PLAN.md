@@ -24,10 +24,12 @@ We introduce a clean top-level package `scd/` and keep `tool/` as a thin compati
 
 ```
 scd/
-├── __main__.py                 # Unified CLI: check | build | run | judge | replay | inspect
+├── __main__.py                 # Unified CLI: check | build | cogen | run | judge | replay
 ├── core/
 │   ├── ast.py                  # Canonical first-order Core AST (Shen reader + future DSL seam)
 │   ├── schema.py               # Schema v2: records, variants, bounded bytes, map/queue/set
+│   ├── bta.py                  # Offline Binding-Time Analysis (S/D annotations, lift, memo)
+│   ├── cogen.py                # Direct generating extension (2nd/3rd Futamura projections)
 │   ├── pe.py                   # Online partial evaluator (evolved from tool/pe.py)
 │   ├── ir.py                   # Normalized structured IR + live scratch-bounds pass (from specializer/backend.py)
 │   ├── report.py               # Specialization report + signed ownership receipt
@@ -109,7 +111,18 @@ Preserve the exact 5 freestanding WASM exports (`memory`, `node_in`, `node_out`,
 4. **Surface DSL seam (`ast.py`):**
    - `pe.py` operates strictly on `CoreAST` (`Define`, `Clause`, `Call`, `Let`, `If`, `Prim`, `Lit`, `Var`). Today, `ast.py` parses Shen; later, a typed surface DSL (e.g., ML/Rust-like record/match syntax) can target `CoreAST` without touching the specializer, simulator, or conformance judge.
 
-### 3.4 Open Capability / Effect-Role Protocol (`scd/roles/protocol.py`)
+### 3.4 Binding-Time Analysis & Direct `cogen` (`scd/core/bta.py`, `scd/core/cogen.py`)
+
+This gives `scd` the full operational power of the **2nd and 3rd Futamura projections**—turning any small domain interpreter into a standalone compiler—without paying the self-application tax (language restriction, online blowup, and double-encoding fragility from 1985-style `mix(mix, mix)`):
+
+1. **Offline BTA (`bta.py`):** Given an ordinary unstaged interpreter `interp(prog, input)` and a binding-time division (`prog: S`, `input: D`), statically annotate every `CoreAST` node as `S` (static—evaluated at compile time) or `D` (dynamic—emitted as IR), inserting explicit `lift` and `memo` points. This also powers the build-time specialization report.
+2. **Direct Generating Extension (`cogen.py`):** Following Holst, Birkedal & Welinder, and Thiemann, `cogen` performs a direct syntax-directed translation over the annotated `CoreAST`:
+   - `S` expressions stay ordinary compile-time code (loops, pattern matches, symbol lookups).
+   - `D` expressions become `scd/core/ir.py` constructors (`["add", ...]`, `["if", ...]`, `["while", ...]`, `["emit", ...]`).
+   - Feeding an unstaged VM, query, decoder, or DSL interpreter into `scd cogen` **automatically emits** the standalone compiler (the exact equivalent of hand-staged `examples/vm/spec.shen`, but derived from ordinary Shen and Jones-optimal with zero leftover `mix` scaffolding).
+3. **Optional Literal Self-Application Control (`experiments/futamura/mix.shen`):** Because `bta.py` already emits two-level annotated syntax, a ~150-line offline `mix.shen` can optionally run literal `mix(mix, interp)` and `mix(mix, mix)` on small interpreters as an independent differential check against `cogen.py`—without ever coupling the production compiler to self-application limits.
+
+### 3.5 Open Capability / Effect-Role Protocol (`scd/roles/protocol.py`)
 
 Replace the hardcoded `EVENT_ROLES` / `EFFECT_ROLES` tuples in `tool/schema.py`, the `if role == ...` switches in `tool/sim/__init__.py`, `tool/host/`, and `LOCAL = {...}` in `tool/host/conform.py` with a single registration interface:
 
@@ -138,7 +151,7 @@ class Capability(Protocol):
   - `packet_io` & `bgp_peer`: models Ethernet frame ingress/egress + BGP route updates (from `example/router-nlb`).
   - `remote_outbox`: models external provider effects with explicit `retention_ticks` expiry (from `experiments/outbox`).
 
-### 3.5 Closed-Loop Production Debugging (`scd/verify/export_trace.py`)
+### 3.6 Closed-Loop Production Debugging (`scd/verify/export_trace.py`)
 
 In `tool/README.md`, section 5 notes: *"A failure found in a higher tier is a log, and a log is not a schedule: to keep it, write the history as a simulator trace or a mutant, where it replays."*
 
@@ -147,12 +160,13 @@ In `tool/README.md`, section 5 notes: *"A failure found in a higher tier is a lo
 2. `export_trace.py` serializes that reconstructed sequence directly into `FORMAT = "sim-trace/2"` (mapping each logged request to a scripted workload step, each crash/boot boundary to a `crash`/`restart` action, and each `cause` link to the corresponding delivery action).
 3. `scd replay out.trace.json` replays the exact production failure locally in milliseconds against the WASM step, and `scd shrink out.trace.json` invokes Hegel/delta-shrinking to produce a minimal reproducer.
 
-### 3.6 Unified CLI (`scd`)
+### 3.7 Unified CLI (`scd`)
 
 | Command | Action |
 |---|---|
 | `scd check <manifest>` | Runs Shen-JIT refinement, deterministic sim, Hegel schedule falsification/shrinking, Maude bounded check (when configured), and mutant teeth. |
 | `scd build <manifest> --target wasm\|native\|solo5\|static-lib -o <dir>` | Specializes spec + static config, emits binary/archive + `report.json` + ownership receipt. |
+| `scd cogen <interp.shen> --division <S,D,...> -o <compiler>` | Runs offline BTA + direct `cogen` (2nd/3rd Futamura projection) to emit a standalone compiler for a domain interpreter. |
 | `scd run <bundle>` | Runs the compiled WASM node with checksummed WAL (`events.log`, `disk.log`) and real capability drivers. |
 | `scd judge <manifest> <node-dirs...> [--export-trace <file>]` | Validates causality, refinement, and invariants from WAL logs; optionally exports a failing run to `sim-trace/2`. |
 | `scd replay <manifest> <trace.json>` | Deterministically replays a `sim-trace/2` trace against native, WASM, and `shen-jit`. |
@@ -178,6 +192,16 @@ In `tool/README.md`, section 5 notes: *"A failure found in a higher tier is a lo
   - An out-of-bounds byte slice write or map capacity overflow traps cleanly with a non-zero failure code.
   - A seeded `memset` regression on the decoder benchmark fails the live-bounds check.
 - **Verification Gate:** New flake check `scd-schema-v2` + all existing checks pass; decoder micro-benchmark drops from ~3.28 µs/row to <0.15 µs/row without hand-editing generated C.
+
+### Phase 1.5: Offline BTA & Direct `cogen` (`scd cogen`)
+- **Deliverables:**
+  - Implement `scd/core/bta.py` (monovariant + polyvariant binding-time analysis over `CoreAST` with `S`/`D`/`lift`/`memo` annotations).
+  - Implement `scd/core/cogen.py` (direct generating extension emitting standalone Shen/Python/WASM compilers targeting `scd/core/ir.py`).
+  - Prove `scd cogen` on `experiments/ordinary_vm/interpreter.shen`: automatically generate a standalone VM compiler whose output matches hand-staged `examples/vm/spec.shen` and `tool/pe.py`.
+- **Teeth (Must Fail):**
+  - Freeze `bta.py` and `cogen.py`, edit an opcode rule in `interpreter.shen`, re-run `scd cogen`, and verify the regenerated compiler produces the changed native behavior.
+  - A binding-time violation (static branch depending on a dynamic value without generalization) is rejected by `bta.py` with a source location.
+- **Verification Gate:** Differential check `cogen(interp)(prog) == pe(interp, prog) == shen_jit(interp, prog, input)` passes across VM, query, and pattern-matcher interpreters.
 
 ### Phase 2: Open Capability Protocol Refactor
 - **Deliverables:**
