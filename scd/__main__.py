@@ -2,11 +2,11 @@
 
 Usage:
   python3 -m scd check <target...>
-  python3 -m scd build <name-or-manifest> [--target native|wasm] -o <dir>
+  python3 -m scd build <name-or-manifest> [--target native|wasm|static-lib] [-o <dir>]
   python3 -m scd run <host.json | packed-dir ...>
   python3 -m scd judge [args...]
   python3 -m scd replay <manifest> <trace.json> [--target native|wasm]
-  python3 -m scd cogen [args...]
+  python3 -m scd cogen <interp.shen> <entry> <division> [--emit-py FILE] [--emit-shen FILE] [--compile-static JSON -o BIN]
 """
 from __future__ import annotations
 
@@ -17,8 +17,11 @@ import json
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 import tempfile
+
+from scd import __version__ as SCD_VERSION
 
 ROOT = Path(__file__).resolve().parent.parent
 TESTS_DIR = Path(__file__).resolve().parent / "tests"
@@ -111,13 +114,53 @@ def cmd_check(argv: list[str]) -> int:
     return 0
 
 
+def resolve_profile(spec: str) -> Path:
+    """Resolve a static-lib JSON profile path or short experiment name."""
+    path = Path(spec)
+    candidates = [
+        path,
+        ROOT / spec,
+        ROOT / "experiments" / spec / "profile.json",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(f"profile not found for {spec!r}")
+
+
 def cmd_build(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="scd build")
-    parser.add_argument("manifest", help="manifest path or example/target name")
-    parser.add_argument("--target", choices=("native", "wasm"), default="native")
-    parser.add_argument("-o", "--output", dest="output", default=None,
-                        help="output directory for compiled artifacts")
+    parser.add_argument("manifest", help="manifest/profile path or example/target name")
+    parser.add_argument(
+        "--target",
+        choices=("native", "wasm", "static-lib"),
+        default="native",
+    )
+    parser.add_argument(
+        "--name",
+        default=None,
+        help="library name for --target static-lib (default: patterns)",
+    )
+    parser.add_argument(
+        "-o", "--output", dest="output", default=None,
+        help="output directory for compiled artifacts",
+    )
     args = parser.parse_args(argv)
+
+    if args.target == "static-lib":
+        try:
+            profile_path = resolve_profile(args.manifest)
+        except FileNotFoundError as exc:
+            print(f"scd build: {exc}", file=sys.stderr)
+            return 2
+
+        lib_name = args.name or "patterns"
+        out_dir = Path(args.output) if args.output else Path("build") / lib_name
+        from scd.targets.static_lib import build_static_lib
+
+        artifact = build_static_lib(profile_path, out_dir, name=lib_name)
+        print(artifact.archive, artifact.header, json.dumps(artifact.stats, sort_keys=True))
+        return 0
 
     try:
         manifest = resolve_manifest(args.manifest)
@@ -127,12 +170,38 @@ def cmd_build(argv: list[str]) -> int:
 
     out_dir = Path(args.output) if args.output else Path("build") / manifest.parent.name
 
-    from tool.compile import build
+    from scd.core.ir import analyze_banks
+    from scd.core.report import build_report, verify_receipt, write_report
+    from tool.compile import DEPTH as COMPILE_DEPTH, build
     from tool.schema import Schema
 
     schema = Schema(manifest)
     with node_target_env(args.target):
         artifact = build(schema, out_dir)
+
+    ir_path = out_dir / "node.ir.json"
+    ir_tree = json.loads(ir_path.read_text(encoding="utf-8"))
+    slot_bound = max(int(artifact.stats.get("slots", 1)), 1)
+    bank_analysis = analyze_banks(ir_tree, slots=slot_bound, depth=COMPILE_DEPTH)
+    spec_path = schema.directory / schema.manifest["spec"]
+    wasm_path = (out_dir / "node.wasm") if args.target == "wasm" else None
+    capabilities = sorted(
+        {kind.role for kind in (*schema.events.values(), *schema.effects.values()) if kind.role}
+    )
+    report = build_report(
+        manifest,
+        [spec_path],
+        ir_tree,
+        artifact.stats,
+        compiler_version=f"scd/{SCD_VERSION}",
+        schema_version=str(schema.manifest.get("schema_version", "node-manifest/1")),
+        capabilities=capabilities,
+        bank_analysis=bank_analysis,
+        wasm_path=wasm_path,
+        base_dir=out_dir.resolve(),
+    )
+    verify_receipt(report, out_dir.resolve())
+    write_report(report, out_dir / "report.json")
 
     print(artifact.library, artifact.executable, json.dumps(artifact.stats, sort_keys=True))
     return 0
@@ -235,21 +304,101 @@ def cmd_replay(argv: list[str]) -> int:
     return 0
 
 
+def _parse_division(spec: str) -> list[str]:
+    valid = {"S", "PS", "D", "D_LIST"}
+    parts = [tok.strip() for tok in spec.split(",") if tok.strip()]
+    if not parts:
+        raise ValueError("division must contain at least one binding time (S, PS, D, D_LIST)")
+    for tok in parts:
+        if tok not in valid:
+            raise ValueError(f"invalid binding time {tok!r}; expected one of {sorted(valid)}")
+    return parts
+
+
 def cmd_cogen(argv: list[str]) -> int:
-    try:
-        mod = importlib.import_module("scd.core.cogen")
-    except ModuleNotFoundError as exc:
-        if exc.name == "scd.core.cogen":
-            print("scd cogen: scd.core.cogen is not yet wired", file=sys.stderr)
-            return 2
-        raise
-    runner = getattr(mod, "main", None)
-    if not callable(runner):
-        print("scd cogen: scd.core.cogen does not expose a main(argv) entry point",
-              file=sys.stderr)
+    parser = argparse.ArgumentParser(prog="scd cogen")
+    parser.add_argument("interp", help="path to first-order Shen interpreter (.shen)")
+    parser.add_argument("entry", help="entry function name (e.g. vm.fold)")
+    parser.add_argument("division", help="comma-separated binding-time division (e.g. S,S,D)")
+    parser.add_argument("--emit-py", dest="emit_py", default=None,
+                        help="write generated standalone Python compiler to FILE")
+    parser.add_argument("--emit-shen", dest="emit_shen", default=None,
+                        help="write generated staged Shen module to FILE")
+    parser.add_argument("--compile-static", dest="compile_static", default=None,
+                        help="JSON static argument(s) to specialize via the generated compiler")
+    parser.add_argument("-o", "--output", dest="output", default=None,
+                        help="output native binary path for --compile-static")
+    args = parser.parse_args(argv)
+
+    interp_path = Path(args.interp)
+    if not interp_path.is_file():
+        print(f"scd cogen: interpreter file not found: {interp_path}", file=sys.stderr)
         return 2
-    result = runner(argv)
-    return 0 if result is None else int(result)
+
+    from scd.core.bta import BTAError
+    from scd.core.cogen import cogen
+    from scd.core.ir import generate as ir_generate
+
+    try:
+        division = _parse_division(args.division)
+        compiler = cogen(interp_path, args.entry, division)
+    except (BTAError, ValueError) as exc:
+        print(f"scd cogen: {exc}", file=sys.stderr)
+        return 2
+
+    if args.emit_py:
+        out_py = Path(args.emit_py)
+        out_py.parent.mkdir(parents=True, exist_ok=True)
+        out_py.write_text(compiler.python_source, encoding="utf-8")
+
+    if args.emit_shen:
+        out_shen = Path(args.emit_shen)
+        out_shen.parent.mkdir(parents=True, exist_ok=True)
+        out_shen.write_text(compiler.shen_source, encoding="utf-8")
+
+    if args.compile_static is not None:
+        try:
+            static_val = json.loads(args.compile_static)
+            ir_tree = (
+                compiler.compile()
+                if compiler.num_static_args == 0
+                else compiler.compile(static_val)
+            )
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            print(f"scd cogen: {exc}", file=sys.stderr)
+            return 2
+
+        if args.output:
+            out_bin = Path(args.output)
+            out_bin.parent.mkdir(parents=True, exist_ok=True)
+            c_src = ir_generate(ir_tree)
+            clang = os.environ.get("CLANG", "clang")
+            with tempfile.TemporaryDirectory(dir=out_bin.parent) as tmp:
+                tmp_bin = Path(tmp) / out_bin.name
+                subprocess.run(
+                    [clang, "-std=c11", "-O2", "-x", "c", "-", "-o", str(tmp_bin)],
+                    input=c_src,
+                    text=True,
+                    check=True,
+                    timeout=60,
+                )
+                os.replace(tmp_bin, out_bin)
+            print(out_bin)
+        else:
+            print(json.dumps(ir_tree))
+    elif not args.emit_py and not args.emit_shen:
+        print(
+            json.dumps(
+                {
+                    "entry": args.entry,
+                    "division": division,
+                    "num_static_args": compiler.num_static_args,
+                },
+                sort_keys=True,
+            )
+        )
+
+    return 0
 
 
 COMMANDS = {
